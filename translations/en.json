@@ -99,7 +99,7 @@
         "schedule_daily_22": "Daily 22:00",
         "schedule_every_6h": "Every 6h",
         "schedule_manual": "Manual",
-        "stats_size": "Snapshot Size",
+        "stats_size": "Repo Storage",
         "stats_files": "Protected Files",
         "stats_snapshots": "Snapshots",
         "stats_encryption": "Encryption",

@@ -27,6 +27,7 @@ local serviceState = "unknown"
 local statusMessage = ""
 local statusData = nil
 local snapshotsList = {}
+local repoStatsData = nil
 local logLines = {}
 local configData = nil
 
@@ -158,6 +159,18 @@ local function loadCachedSnapshots()
   end
 end
 
+local function loadCachedStats()
+  repoStatsData = nil
+  local path = noctalia.expandPath("~/.cache/noctalia-restic/stats.json")
+  local raw = noctalia.readFile(path)
+  if raw and raw ~= "" then
+    local ok, data = pcall(noctalia.json.decode, raw)
+    if ok and type(data) == "table" then
+      repoStatsData = data
+    end
+  end
+end
+
 local function getBackupStats()
   local totalBytes = 0
   local totalFiles = 0
@@ -206,9 +219,10 @@ local function getBackupStats()
 
   local minStr = (minBytes < math.huge and maxBytes > 0) and formatBytes(minBytes) or "0 B"
   local maxStr = (maxBytes > 0) and formatBytes(maxBytes) or "0 B"
+  local repoBytes = (repoStatsData and tonumber(repoStatsData.total_size)) or totalBytes
 
   return {
-    sizeStr = formatBytes(totalBytes),
+    sizeStr = formatBytes(repoBytes),
     totalFiles = totalFiles > 0 and tostring(totalFiles) or "—",
     snapshotCount = tostring(#snapshotsList),
     graphPoints = graphPoints,
@@ -272,6 +286,7 @@ local function refreshStatus(forceRender)
     local nowActive = (serviceState == "active" or serviceState == "activating")
     if wasActive and not nowActive then
       loadCachedSnapshots()
+      loadCachedStats()
       refreshLogs(false)
       checkLockStatus()
     end
@@ -284,6 +299,7 @@ end
 local function refreshAll()
   loadConfigFile()
   loadCachedSnapshots()
+  loadCachedStats()
   refreshStatus(true)
   refreshLogs(true)
   checkLockStatus()
@@ -307,6 +323,7 @@ local function fetchCloudSnapshots()
       if ok and type(data) == "table" and data.ok then
         statusMessage = string.format("Fetched %d snapshots.", data.count or 0)
         loadCachedSnapshots()
+        loadCachedStats()
       else
         statusMessage = (ok and type(data) == "table" and data.error) or tr("panel.fetch_snapshots_failed")
       end

@@ -28,6 +28,7 @@ RUNNER_SCRIPT = os.path.join(DATA_DIR, "runner.sh")
 
 CACHE_DIR = os.path.expanduser("~/.cache/noctalia-restic")
 SNAPSHOTS_CACHE = os.path.join(CACHE_DIR, "snapshots.json")
+STATS_CACHE = os.path.join(CACHE_DIR, "stats.json")
 
 STATE_DIR = os.path.expanduser("~/.local/state/noctalia-restic")
 STATUS_FILE = os.path.join(STATE_DIR, "status.json")
@@ -523,6 +524,42 @@ def cmd_install():
         print(json.dumps({"ok": False, "error": str(exc)}))
 
 
+def cmd_fetch_stats(emit_stdout=True):
+    """Fetch deduplicated repository size stats and cache locally."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    cfg = load_config()
+    repo = cfg.get("repository", "")
+    pwd_cmd = cfg.get("password_command", "")
+
+    cmd = [
+        "restic", "stats",
+        "--mode", "raw-data",
+        "-r", repo,
+        "--password-command", pwd_cmd,
+        "--json",
+    ]
+
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if res.returncode == 0:
+            data = json.loads(res.stdout) or {}
+            if not isinstance(data, dict):
+                raise ValueError("Unexpected non-object JSON from restic stats")
+            data["cached_at"] = int(time.time())
+            _atomic_write(STATS_CACHE, json.dumps(data, indent=2) + "\n", mode=0o600)
+            if emit_stdout:
+                print(json.dumps({"ok": True, "stats": data}))
+            return True
+        if emit_stdout:
+            err = res.stderr.strip() or f"restic stats exited with code {res.returncode}"
+            print(json.dumps({"ok": False, "error": err}))
+        return False
+    except Exception as e:
+        if emit_stdout:
+            print(json.dumps({"ok": False, "error": str(e)}))
+        return False
+
+
 def cmd_fetch_snapshots(emit_stdout=True):
     """Fetch snapshots JSON from restic and cache locally."""
     os.makedirs(CACHE_DIR, exist_ok=True)
@@ -544,6 +581,7 @@ def cmd_fetch_snapshots(emit_stdout=True):
             if not isinstance(data, list):
                 raise ValueError("Unexpected non-list JSON from restic snapshots")
             _atomic_write(SNAPSHOTS_CACHE, json.dumps(data, indent=2) + "\n", mode=0o600)
+            cmd_fetch_stats(emit_stdout=False)
             if emit_stdout:
                 print(json.dumps({"ok": True, "count": len(data), "cached_at": int(time.time())}))
             return True
@@ -673,6 +711,7 @@ def cmd_prune():
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if res.returncode == 0:
+            cmd_fetch_snapshots(emit_stdout=False)
             print(json.dumps({"ok": True, "message": "Pruning finished successfully."}))
         else:
             err = res.stderr.strip() or f"restic forget --prune exited with code {res.returncode}"
@@ -737,6 +776,8 @@ def main():
         cmd_record_status(code, err_msg)
     elif subcmd == "fetch-snapshots":
         cmd_fetch_snapshots()
+    elif subcmd == "fetch-stats":
+        cmd_fetch_stats()
     elif subcmd == "restore":
         sid = sys.argv[2] if len(sys.argv) > 2 else ""
         include_path = sys.argv[3] if len(sys.argv) > 3 else ""
