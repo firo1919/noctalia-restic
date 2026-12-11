@@ -20,6 +20,7 @@ local serviceName = "noctalia-restic.service"
 local repository = "rclone:EncryptedGoogleDrive:Backups"
 local passwordCommand = "rbw get restic-pass"
 local enablePrune = false
+local staleHours = 48
 
 local activeTab = "overview" -- "overview" | "snapshots" | "logs" | "settings"
 local serviceState = "unknown"
@@ -508,10 +509,16 @@ local function cancelPrune()
   render()
 end
 
+local function isBackupStale()
+  local epoch = statusData and tonumber(statusData.last_backup_epoch) or 0
+  return epoch > 0 and (os.time() - epoch) >= (staleHours * 3600)
+end
+
 function render()
   local stateText = tr("panel.status_idle")
   local stateColor = "on_surface_variant"
   local stateGlyph = "cloud-check"
+  local stale = isBackupStale()
 
   if serviceState == "active" or serviceState == "activating" then
     stateText = tr("panel.status_running")
@@ -519,6 +526,10 @@ function render()
     stateGlyph = "loader"
   elseif serviceState == "failed" or (statusData and statusData.status == "failed") or isLocked then
     stateText = tr("panel.status_failed")
+    stateColor = "error"
+    stateGlyph = "alert-triangle"
+  elseif stale then
+    stateText = tr("panel.status_stale")
     stateColor = "error"
     stateGlyph = "alert-triangle"
   elseif serviceState == "unknown" then
@@ -616,6 +627,19 @@ function render()
           text = statusMessage,
           fontSize = 11,
           color = pruneArmed and "error" or "primary",
+          flexGrow = 1,
+        }),
+      })
+    )
+  elseif stale then
+    table.insert(
+      children,
+      ui.row({ paddingH = 8, paddingV = 4, align = "center", gap = 6 }, {
+        ui.glyph({ name = "alert-triangle", size = 14, color = "error" }),
+        ui.label({
+          text = string.format(tr("panel.stale_banner"), staleHours),
+          fontSize = 11,
+          color = "error",
           flexGrow = 1,
         }),
       })
@@ -1025,6 +1049,7 @@ function onOpen(_context)
   repository = noctalia.getConfig("repository") or "rclone:EncryptedGoogleDrive:Backups"
   passwordCommand = noctalia.getConfig("password_command") or "rbw get restic-pass"
   enablePrune = noctalia.getConfig("enable_prune_action") == true
+  staleHours = math.max(tonumber(noctalia.getConfig("stale_hours")) or 48, 1)
 
   statusMessage = ""
   pruneArmed = false

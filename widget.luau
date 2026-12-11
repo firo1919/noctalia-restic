@@ -7,6 +7,7 @@ local serviceName = noctalia.getConfig("service_name") or "noctalia-restic.servi
 local showText = noctalia.getConfig("show_status_text") == true
 local pollSeconds = tonumber(noctalia.getConfig("poll_interval_seconds")) or 6
 local pollMs = math.max(pollSeconds, 3) * 1000
+local staleHours = math.max(tonumber(noctalia.getConfig("stale_hours")) or 48, 1)
 
 local currentState = "unknown"
 local lastBackupHuman = "Never"
@@ -75,10 +76,15 @@ local function loadStatusJson()
   end
 end
 
+local function isBackupStale()
+  return lastBackupEpoch > 0 and (os.time() - lastBackupEpoch) >= (staleHours * 3600)
+end
+
 local function updatePresentation()
   loadStatusJson()
 
   local relTime = formatRelativeTime(lastBackupEpoch)
+  local stale = isBackupStale()
 
   if currentState == "active" or currentState == "activating" then
     barWidget.setGlyph("loader")
@@ -99,6 +105,17 @@ local function updatePresentation()
       { key = "Last Run", value = lastBackupHuman .. " (" .. relTime .. ")" },
       { key = "Target", value = repoTarget },
       { key = "Left-click", value = "Inspect logs & unlock" },
+    })
+  elseif stale then
+    barWidget.setGlyph("alert-triangle")
+    barWidget.setGlyphColor("error")
+    barWidget.setText(showText and noctalia.tr("widget.text_stale") or "")
+    barWidget.setTooltip({
+      { key = "Status", value = noctalia.tr("widget.status_stale") },
+      { key = "Last Backup", value = relTime .. " (" .. lastBackupHuman .. ")" },
+      { key = "Target", value = repoTarget },
+      { key = "Left-click", value = "Open Dashboard" },
+      { key = "Right-click", value = "Start Backup Now" },
     })
   else
     barWidget.setGlyph("cloud-check")
