@@ -557,12 +557,20 @@ def cmd_fetch_snapshots(emit_stdout=True):
         return False
 
 
-def cmd_restore(snapshot_id):
-    """Restore a snapshot non-destructively into ~/Restored/<timestamp>-<id>/."""
+def cmd_restore(snapshot_id, include_path=""):
+    """Restore a snapshot (or filtered path) non-destructively into ~/Restored/<timestamp>-<id>/."""
     snapshot_id = (snapshot_id or "").strip()
     if not snapshot_id or not SNAPSHOT_ID_RE.match(snapshot_id):
         print(json.dumps({"ok": False, "error": "Invalid or missing snapshot ID"}))
         return
+
+    include_clean = (include_path or "").strip()
+    if include_clean:
+        try:
+            _require_single_line(include_clean, "include_path")
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return
 
     cfg = load_config()
     repo = cfg.get("repository", "")
@@ -583,16 +591,21 @@ def cmd_restore(snapshot_id):
         "-r", repo,
         "--password-command", pwd_cmd,
     ]
+    if include_clean:
+        cmd.extend(["--include", os.path.expanduser(include_clean)])
 
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if res.returncode == 0:
-            print(json.dumps({
+            payload = {
                 "ok": True,
                 "snapshot_id": snapshot_id,
                 "target": target_dir,
                 "message": f"Snapshot #{snapshot_id[:8]} restored safely to {target_dir}",
-            }))
+            }
+            if include_clean:
+                payload["include"] = include_clean
+            print(json.dumps(payload))
         else:
             err = res.stderr.strip() or f"restic restore exited with code {res.returncode}"
             print(json.dumps({"ok": False, "error": err}))
@@ -726,7 +739,8 @@ def main():
         cmd_fetch_snapshots()
     elif subcmd == "restore":
         sid = sys.argv[2] if len(sys.argv) > 2 else ""
-        cmd_restore(sid)
+        include_path = sys.argv[3] if len(sys.argv) > 3 else ""
+        cmd_restore(sid, include_path)
     elif subcmd == "check-lock":
         cmd_check_lock()
     elif subcmd == "unlock":

@@ -38,6 +38,7 @@ local cfgRepo = ""
 local cfgPwdCmd = ""
 local cfgSources = ""
 local cfgPreset = "daily_03"
+local restoreIncludePath = ""
 
 local isWorking = false
 local isFetchingSnapshots = false
@@ -316,6 +317,10 @@ local function fetchCloudSnapshots()
   end, 90000)
 end
 
+local function openRestoredFolder()
+  noctalia.runAsync('mkdir -p "$HOME/Restored" && xdg-open "$HOME/Restored" >/dev/null 2>&1 &')
+end
+
 local function restoreSnapshot(snapshotId)
   if isWorking then
     return
@@ -325,7 +330,11 @@ local function restoreSnapshot(snapshotId)
   render()
 
   local scriptPath = getHelperScriptPath()
+  local trimmedInclude = noctalia.string.trim(restoreIncludePath or "")
   local cmd = "python3 " .. shellQuote(scriptPath) .. " restore " .. shellQuote(snapshotId)
+  if trimmedInclude ~= "" then
+    cmd = cmd .. " " .. shellQuote(trimmedInclude)
+  end
 
   noctalia.runAsync(cmd, function(res)
     isWorking = false
@@ -916,7 +925,7 @@ function render()
 
     table.insert(
       snapItems,
-      ui.row({ align = "center", justify = "between" }, {
+      ui.row({ align = "center", justify = "between", gap = 4 }, {
         ui.label({
           text = string.format("%s (%d)", tr("panel.snapshots_title"), #snapshotsList),
           fontSize = 12,
@@ -925,12 +934,30 @@ function render()
           flexGrow = 1,
         }),
         ui.button({
+          text = tr("panel.btn_open_restored"),
+          glyph = "folder-open",
+          variant = "ghost",
+          fontSize = 10,
+          onClick = openRestoredFolder,
+        }),
+        ui.button({
           text = isFetchingSnapshots and tr("panel.fetching_short") or tr("panel.btn_fetch_snapshots"),
           glyph = "refresh",
           variant = "ghost",
-          fontSize = 11,
+          fontSize = 10,
           onClick = fetchCloudSnapshots,
         }),
+      })
+    )
+
+    table.insert(
+      snapItems,
+      ui.input({
+        value = restoreIncludePath,
+        placeholder = tr("panel.restore_filter_placeholder"),
+        onChange = function(val)
+          restoreIncludePath = val
+        end,
       })
     )
 
