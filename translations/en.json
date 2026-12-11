@@ -34,6 +34,7 @@
         "status_idle": "Idle / Ready",
         "status_running": "Backup In Progress",
         "status_failed": "Backup Failed",
+        "status_warning": "Completed (Warnings)",
         "status_stale": "Backup Overdue",
         "status_unknown": "Checking...",
         "btn_backup_now": "Backup Now",
@@ -54,6 +55,7 @@
         "never_recorded": "Never recorded",
         "repo_locked_banner": "Repository is locked. Click 'Unlock Repo' to clear the lock.",
         "stale_banner": "Backup is overdue (older than %dh). Run a backup soon.",
+        "warning_banner": "Last backup completed with unreadable files (exit code 3). Check Logs tab.",
         "unlocking": "Unlocking repository...",
         "unlocked_ok": "Repository unlocked successfully!",
         "unlock_failed": "Unlock failed",
@@ -103,11 +105,13 @@
         "failed_tooltip": "Restic: Last backup failed! Click to inspect logs or unlock",
         "status_running": "Backup in progress...",
         "status_failed": "Backup FAILED",
+        "status_warning": "Completed with warnings",
         "status_stale": "Backup OVERDUE",
         "status_healthy": "Healthy / Up to date",
         "status_initializing": "Restic: Initializing...",
         "text_running": "Backing up...",
         "text_failed": "Backup Failed",
+        "text_warning": "Backup Warning",
         "text_stale": "Backup Overdue"
     }
 }

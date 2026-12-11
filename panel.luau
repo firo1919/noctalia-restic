@@ -548,6 +548,10 @@ function render()
     stateText = tr("panel.status_stale")
     stateColor = "error"
     stateGlyph = "alert-triangle"
+  elseif statusData and statusData.status == "warning" then
+    stateText = tr("panel.status_warning")
+    stateColor = "primary"
+    stateGlyph = "alert-triangle"
   elseif serviceState == "unknown" then
     stateText = tr("panel.status_unknown")
   end
@@ -656,6 +660,19 @@ function render()
           text = string.format(tr("panel.stale_banner"), staleHours),
           fontSize = 11,
           color = "error",
+          flexGrow = 1,
+        }),
+      })
+    )
+  elseif statusData and statusData.status == "warning" then
+    table.insert(
+      children,
+      ui.row({ paddingH = 8, paddingV = 4, align = "center", gap = 6 }, {
+        ui.glyph({ name = "alert-triangle", size = 14, color = "primary" }),
+        ui.label({
+          text = tr("panel.warning_banner"),
+          fontSize = 11,
+          color = "primary",
           flexGrow = 1,
         }),
       })

@@ -14,6 +14,7 @@ local lastBackupHuman = "Never"
 local lastBackupEpoch = 0
 local repoTarget = "Not configured"
 local isFailed = false
+local isWarning = false
 
 local function shellQuote(s)
   return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
@@ -54,6 +55,7 @@ local function loadStatusJson()
   lastBackupEpoch = 0
   repoTarget = formatRepoTarget(noctalia.getConfig("repository"))
   isFailed = false
+  isWarning = false
 
   local path = noctalia.expandPath("~/.local/state/noctalia-restic/status.json")
   local raw = noctalia.readFile(path)
@@ -71,6 +73,8 @@ local function loadStatusJson()
       end
       if data.status == "failed" then
         isFailed = true
+      elseif data.status == "warning" then
+        isWarning = true
       end
     end
   end
@@ -115,6 +119,17 @@ local function updatePresentation()
       { key = "Last Backup", value = relTime .. " (" .. lastBackupHuman .. ")" },
       { key = "Target", value = repoTarget },
       { key = "Left-click", value = "Open Dashboard" },
+      { key = "Right-click", value = "Start Backup Now" },
+    })
+  elseif isWarning then
+    barWidget.setGlyph("alert-triangle")
+    barWidget.setGlyphColor("primary")
+    barWidget.setText(showText and noctalia.tr("widget.text_warning") or "")
+    barWidget.setTooltip({
+      { key = "Status", value = noctalia.tr("widget.status_warning") },
+      { key = "Last Backup", value = relTime .. " (" .. lastBackupHuman .. ")" },
+      { key = "Target", value = repoTarget },
+      { key = "Left-click", value = "Inspect logs" },
       { key = "Right-click", value = "Start Backup Now" },
     })
   else

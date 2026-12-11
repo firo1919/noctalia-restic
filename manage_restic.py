@@ -281,9 +281,12 @@ fi
 # Execute backup
 restic backup --retry-lock 2m {excludes_args} {sources_str}
 backup_rc=$?
-if [ "$backup_rc" -ne 0 ]; then
+if [ "$backup_rc" -ne 0 ] && [ "$backup_rc" -ne 3 ]; then
   echo "Restic backup failed with exit code $backup_rc" >&2
   exit "$backup_rc"
+fi
+if [ "$backup_rc" -eq 3 ]; then
+  echo "Restic backup completed with warnings (some files unreadable; exit code 3)." >&2
 fi
 
 # Apply retention policy
@@ -297,6 +300,10 @@ forget_rc=$?
 if [ "$forget_rc" -ne 0 ]; then
   echo "Restic forget failed with exit code $forget_rc" >&2
   exit "$forget_rc"
+fi
+
+if [ "$backup_rc" -eq 3 ]; then
+  exit 3
 fi
 
 echo "Finished Noctalia Restic Backup: $(date '+%Y-%m-%d %H:%M:%S')"
@@ -318,6 +325,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart={_systemd_quote(RUNNER_SCRIPT)}
+SuccessExitStatus=3
 Nice=19
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
@@ -382,7 +390,12 @@ def cmd_record_status(exit_code_str):
     cfg = load_config()
     os.makedirs(STATE_DIR, exist_ok=True)
 
-    status = "success" if exit_code == 0 else "failed"
+    if exit_code == 0:
+        status = "success"
+    elif exit_code == 3:
+        status = "warning"
+    else:
+        status = "failed"
 
     status_data = {
         "last_backup_epoch": int(time.time()),
@@ -402,6 +415,22 @@ def cmd_record_status(exit_code_str):
             capture_output=True,
         )
         # Refresh snapshot cache quietly without polluting stdout
+        try:
+            cmd_fetch_snapshots(emit_stdout=False)
+        except Exception:
+            pass
+    elif exit_code == 3:
+        subprocess.run(
+            [
+                "notify-send",
+                "Restic Cloud Backup",
+                "Backup completed with warnings (some source files unreadable; exit code 3).",
+                "-a",
+                "Noctalia",
+            ],
+            check=False,
+            capture_output=True,
+        )
         try:
             cmd_fetch_snapshots(emit_stdout=False)
         except Exception:
