@@ -520,8 +520,10 @@ def cmd_install():
             "service": SERVICE_FILE,
             "timer": TIMER_FILE,
         }))
+        return True
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
+        return False
 
 
 def cmd_fetch_stats(emit_stdout=True):
@@ -600,7 +602,7 @@ def cmd_restore(snapshot_id, include_path=""):
     snapshot_id = (snapshot_id or "").strip()
     if not snapshot_id or not SNAPSHOT_ID_RE.match(snapshot_id):
         print(json.dumps({"ok": False, "error": "Invalid or missing snapshot ID"}))
-        return
+        return False
 
     include_clean = (include_path or "").strip()
     if include_clean:
@@ -608,7 +610,7 @@ def cmd_restore(snapshot_id, include_path=""):
             _require_single_line(include_clean, "include_path")
         except ValueError as exc:
             print(json.dumps({"ok": False, "error": str(exc)}))
-            return
+            return False
 
     cfg = load_config()
     repo = cfg.get("repository", "")
@@ -644,11 +646,13 @@ def cmd_restore(snapshot_id, include_path=""):
             if include_clean:
                 payload["include"] = include_clean
             print(json.dumps(payload))
-        else:
-            err = res.stderr.strip() or f"restic restore exited with code {res.returncode}"
-            print(json.dumps({"ok": False, "error": err}))
+            return True
+        err = res.stderr.strip() or f"restic restore exited with code {res.returncode}"
+        print(json.dumps({"ok": False, "error": err}))
+        return False
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)}))
+        return False
 
 
 def cmd_check_lock():
@@ -662,7 +666,7 @@ def cmd_check_lock():
         if res.returncode != 0:
             err = res.stderr.strip() or f"restic list locks exited with code {res.returncode}"
             print(json.dumps({"ok": False, "locked": False, "error": err}))
-            return
+            return False
         locks = [
             line.strip()
             for line in res.stdout.splitlines()
@@ -670,8 +674,10 @@ def cmd_check_lock():
         ]
         is_locked = len(locks) > 0
         print(json.dumps({"ok": True, "locked": is_locked, "locks": locks}))
+        return True
     except Exception as e:
         print(json.dumps({"ok": False, "locked": False, "error": str(e)}))
+        return False
 
 
 def cmd_unlock():
@@ -684,11 +690,13 @@ def cmd_unlock():
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if res.returncode == 0:
             print(json.dumps({"ok": True, "message": "Repository unlocked successfully!"}))
-        else:
-            err = res.stderr.strip() or f"restic unlock exited with code {res.returncode}"
-            print(json.dumps({"ok": False, "error": err}))
+            return True
+        err = res.stderr.strip() or f"restic unlock exited with code {res.returncode}"
+        print(json.dumps({"ok": False, "error": err}))
+        return False
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)}))
+        return False
 
 
 def cmd_prune():
@@ -713,11 +721,13 @@ def cmd_prune():
         if res.returncode == 0:
             cmd_fetch_snapshots(emit_stdout=False)
             print(json.dumps({"ok": True, "message": "Pruning finished successfully."}))
-        else:
-            err = res.stderr.strip() or f"restic forget --prune exited with code {res.returncode}"
-            print(json.dumps({"ok": False, "error": err}))
+            return True
+        err = res.stderr.strip() or f"restic forget --prune exited with code {res.returncode}"
+        print(json.dumps({"ok": False, "error": err}))
+        return False
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)}))
+        return False
 
 
 def cmd_status():
@@ -729,16 +739,18 @@ def cmd_status():
             if isinstance(data, dict):
                 data["ok"] = True
                 print(json.dumps(data))
-                return
+                return True
         except Exception:
             pass
     print(json.dumps({"ok": False, "error": "No status file found"}))
+    return False
 
 
 def cmd_get_config():
     """Print current configuration JSON."""
     cfg = load_config()
     print(json.dumps(cfg))
+    return True
 
 
 def cmd_set_config(raw_json):
@@ -753,11 +765,14 @@ def cmd_set_config(raw_json):
             "ok": True,
             "message": "Configuration updated and systemd units re-applied.",
         }))
+        return True
     except subprocess.CalledProcessError as e:
         err = (e.stderr or e.stdout or str(e)).strip()
         print(json.dumps({"ok": False, "error": f"systemctl failed: {err}"}))
+        return False
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)}))
+        return False
 
 
 def main():
@@ -766,8 +781,9 @@ def main():
         sys.exit(1)
 
     subcmd = sys.argv[1]
+    ok = True
     if subcmd == "install":
-        cmd_install()
+        ok = cmd_install()
     elif subcmd == "preflight":
         cmd_preflight(plain="--plain" in sys.argv[2:])
     elif subcmd == "record-status":
@@ -775,28 +791,31 @@ def main():
         err_msg = sys.argv[3] if len(sys.argv) > 3 else ""
         cmd_record_status(code, err_msg)
     elif subcmd == "fetch-snapshots":
-        cmd_fetch_snapshots()
+        ok = cmd_fetch_snapshots()
     elif subcmd == "fetch-stats":
-        cmd_fetch_stats()
+        ok = cmd_fetch_stats()
     elif subcmd == "restore":
         sid = sys.argv[2] if len(sys.argv) > 2 else ""
         include_path = sys.argv[3] if len(sys.argv) > 3 else ""
-        cmd_restore(sid, include_path)
+        ok = cmd_restore(sid, include_path)
     elif subcmd == "check-lock":
-        cmd_check_lock()
+        ok = cmd_check_lock()
     elif subcmd == "unlock":
-        cmd_unlock()
+        ok = cmd_unlock()
     elif subcmd == "prune":
-        cmd_prune()
+        ok = cmd_prune()
     elif subcmd == "status":
-        cmd_status()
+        ok = cmd_status()
     elif subcmd == "get-config":
-        cmd_get_config()
+        ok = cmd_get_config()
     elif subcmd == "set-config":
         raw = sys.argv[2] if len(sys.argv) > 2 else "{}"
-        cmd_set_config(raw)
+        ok = cmd_set_config(raw)
     else:
         print(json.dumps({"ok": False, "error": f"Unknown command '{subcmd}'"}))
+        sys.exit(1)
+
+    if not ok:
         sys.exit(1)
 
 
