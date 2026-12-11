@@ -445,6 +445,25 @@ local function isServiceActive()
   return serviceState == "active" or serviceState == "activating"
 end
 
+local function stopBackup()
+  if not isServiceActive() then
+    return
+  end
+  statusMessage = tr("panel.backup_stopping")
+  render()
+  noctalia.runAsync("systemctl --user stop " .. shellQuote(serviceName), function(res)
+    if res and res.exitCode == 0 then
+      statusMessage = tr("panel.backup_stopped")
+      notify(tr("panel.title"), statusMessage, false)
+    else
+      local err = (res and res.stderr ~= "") and res.stderr or tr("panel.backup_stop_failed")
+      statusMessage = err
+      notify(tr("panel.title"), err, true)
+    end
+    refreshAll()
+  end, 15000)
+end
+
 local function unlockRepo()
   if isWorking then
     return
@@ -803,15 +822,30 @@ function render()
     table.insert(overviewItems, ui.separator())
 
     -- Action Buttons Row
-    local actionButtons = {
-      ui.button({
-        text = tr("panel.btn_backup_now"),
-        glyph = "player-play",
-        variant = "primary",
-        onClick = triggerBackup,
-        flexGrow = 1,
-      }),
-    }
+    local actionButtons = {}
+    if isServiceActive() then
+      table.insert(
+        actionButtons,
+        ui.button({
+          text = tr("panel.btn_stop_backup"),
+          glyph = "player-stop",
+          variant = "destructive",
+          onClick = stopBackup,
+          flexGrow = 1,
+        })
+      )
+    else
+      table.insert(
+        actionButtons,
+        ui.button({
+          text = tr("panel.btn_backup_now"),
+          glyph = "player-play",
+          variant = "primary",
+          onClick = triggerBackup,
+          flexGrow = 1,
+        })
+      )
+    end
 
     if isLocked then
       table.insert(
