@@ -11,8 +11,12 @@ local pollMs = math.max(pollSeconds, 3) * 1000
 local currentState = "unknown"
 local lastBackupHuman = "Never"
 local lastBackupEpoch = 0
-local repoTarget = "Google Drive"
+local repoTarget = "Not configured"
 local isFailed = false
+
+local function shellQuote(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
 
 local function formatRelativeTime(epoch)
   if not epoch or epoch == 0 then
@@ -34,7 +38,22 @@ local function formatRelativeTime(epoch)
   end
 end
 
+local function formatRepoTarget(repo)
+  if not repo or repo == "" then
+    return "Not configured"
+  end
+  if repo:find("GoogleDrive") then
+    return "Google Drive (Cloud)"
+  end
+  return repo:match("([^/:]+)$") or repo
+end
+
 local function loadStatusJson()
+  lastBackupHuman = "Never"
+  lastBackupEpoch = 0
+  repoTarget = formatRepoTarget(noctalia.getConfig("repository"))
+  isFailed = false
+
   local path = noctalia.expandPath("~/.local/state/noctalia-restic/status.json")
   local raw = noctalia.readFile(path)
   if raw and raw ~= "" then
@@ -47,17 +66,10 @@ local function loadStatusJson()
         lastBackupEpoch = tonumber(data.last_backup_epoch) or 0
       end
       if data.repository then
-        local r = data.repository
-        if r:find("GoogleDrive") then
-          repoTarget = "Google Drive (Cloud)"
-        else
-          repoTarget = r:match("([^/:]+)$") or r
-        end
+        repoTarget = formatRepoTarget(data.repository)
       end
       if data.status == "failed" then
         isFailed = true
-      elseif data.status == "success" then
-        isFailed = false
       end
     end
   end
@@ -73,9 +85,9 @@ local function updatePresentation()
     barWidget.setGlyphColor("primary")
     barWidget.setText(showText and noctalia.tr("widget.text_running") or "")
     barWidget.setTooltip({
-      { key = "Status", value = "Backup in progress..." },
+      { key = "Status", value = noctalia.tr("widget.status_running") },
       { key = "Target", value = repoTarget },
-      { key = "Started", value = relTime },
+      { key = "Last Backup", value = relTime },
       { key = "Left-click", value = "Open live dashboard" },
     })
   elseif currentState == "failed" or isFailed then
@@ -83,7 +95,7 @@ local function updatePresentation()
     barWidget.setGlyphColor("error")
     barWidget.setText(showText and noctalia.tr("widget.text_failed") or "")
     barWidget.setTooltip({
-      { key = "Status", value = "Backup FAILED" },
+      { key = "Status", value = noctalia.tr("widget.status_failed") },
       { key = "Last Run", value = lastBackupHuman .. " (" .. relTime .. ")" },
       { key = "Target", value = repoTarget },
       { key = "Left-click", value = "Inspect logs & unlock" },
@@ -93,7 +105,7 @@ local function updatePresentation()
     barWidget.setGlyphColor("on_surface")
     barWidget.setText("")
     barWidget.setTooltip({
-      { key = "Status", value = "Healthy / Up to date" },
+      { key = "Status", value = noctalia.tr("widget.status_healthy") },
       { key = "Last Backup", value = relTime .. " (" .. lastBackupHuman .. ")" },
       { key = "Target", value = repoTarget },
       { key = "Left-click", value = "Open Dashboard" },
@@ -103,9 +115,10 @@ local function updatePresentation()
 end
 
 function checkStatus()
-  noctalia.runAsync("systemctl --user is-active " .. serviceName, function(res)
+  noctalia.runAsync("systemctl --user is-active " .. shellQuote(serviceName), function(res)
     local out = (res and res.stdout) or ""
-    currentState = out:gsub("%s+", "")
+    local nextState = out:gsub("%s+", "")
+    currentState = nextState ~= "" and nextState or "unknown"
     updatePresentation()
   end)
 end
@@ -124,5 +137,5 @@ loadStatusJson()
 barWidget.setGlyph("cloud")
 barWidget.setGlyphColor("on_surface")
 barWidget.setText("")
-barWidget.setTooltip("Restic: Initializing...")
+barWidget.setTooltip(noctalia.tr("widget.status_initializing"))
 checkStatus()

@@ -1,12 +1,20 @@
 --!nonstrict
 -- Restic control panel for Noctalia.
 -- Features:
--- 1. Multi-tab dashboard: Overview (with 100% dynamic stats & size trend graph), Snapshots, Logs, and Settings.
+-- 1. Multi-tab dashboard: Overview (with dynamic stats & size trend graph), Snapshots, Logs, and Settings.
 -- 2. Instant status reporting from ~/.local/state/noctalia-restic/status.json.
 -- 3. Cached snapshot browser with non-destructive restore into ~/Restored/.
 -- 4. Dynamic Systemd Generator: configure repository, sources, schedule, and generate units.
 -- 5. Two-step safety armed confirmation on Prune.
 -- 6. Dynamic Unlock Button: visible ONLY when repository is locked.
+
+local DEFAULT_EXCLUDES = {
+  "**/.cache",
+  "**/node_modules",
+  "**/target",
+  "**/.venv",
+  "**/.git/objects",
+}
 
 local serviceName = "noctalia-restic.service"
 local repository = "rclone:EncryptedGoogleDrive:Backups"
@@ -49,6 +57,28 @@ local function getHelperScriptPath()
   return noctalia.pluginDir() .. "/manage_restic.py"
 end
 
+local function notify(title, msg, isError)
+  if isError then
+    noctalia.notifyError(title, msg)
+    noctalia.runAsync(
+      "notify-send "
+        .. shellQuote(title)
+        .. " "
+        .. shellQuote(msg)
+        .. ' -u critical -a "Noctalia" 2>/dev/null || true'
+    )
+  else
+    noctalia.notify(title, msg)
+    noctalia.runAsync(
+      "notify-send "
+        .. shellQuote(title)
+        .. " "
+        .. shellQuote(msg)
+        .. ' -a "Noctalia" 2>/dev/null || true'
+    )
+  end
+end
+
 local function formatBytes(bytes)
   if not bytes or bytes <= 0 then
     return "0 B"
@@ -76,6 +106,7 @@ local function cleanLogLine(raw)
 end
 
 local function loadStatusFile()
+  statusData = nil
   local path = noctalia.expandPath("~/.local/state/noctalia-restic/status.json")
   local raw = noctalia.readFile(path)
   if raw and raw ~= "" then
@@ -87,6 +118,12 @@ local function loadStatusFile()
 end
 
 local function loadConfigFile()
+  configData = nil
+  cfgRepo = repository
+  cfgPwdCmd = passwordCommand
+  cfgSources = "~/Personal"
+  cfgPreset = "daily_03"
+
   local path = noctalia.expandPath("~/.config/noctalia-restic/config.json")
   local raw = noctalia.readFile(path)
   if raw and raw ~= "" then
@@ -95,7 +132,7 @@ local function loadConfigFile()
       configData = data
       cfgRepo = data.repository or repository
       cfgPwdCmd = data.password_command or passwordCommand
-      if data.sources and type(data.sources) == "table" then
+      if data.sources and type(data.sources) == "table" and #data.sources > 0 then
         cfgSources = table.concat(data.sources, ", ")
       end
       if data.schedule and type(data.schedule) == "table" then
@@ -106,12 +143,12 @@ local function loadConfigFile()
 end
 
 local function loadCachedSnapshots()
+  snapshotsList = {}
   local path = noctalia.expandPath("~/.cache/noctalia-restic/snapshots.json")
   local raw = noctalia.readFile(path)
   if raw and raw ~= "" then
     local ok, data = pcall(noctalia.json.decode, raw)
     if ok and type(data) == "table" then
-      snapshotsList = {}
       for i = #data, 1, -1 do
         table.insert(snapshotsList, data[i])
       end
@@ -180,11 +217,11 @@ end
 
 local function checkLockStatus()
   local scriptPath = getHelperScriptPath()
-  local cmd = 'python3 ' .. shellQuote(scriptPath) .. ' check-lock'
+  local cmd = "python3 " .. shellQuote(scriptPath) .. " check-lock"
   noctalia.runAsync(cmd, function(res)
     if res and res.stdout and res.stdout ~= "" then
       local ok, data = pcall(noctalia.json.decode, res.stdout)
-      if ok and type(data) == "table" then
+      if ok and type(data) == "table" and data.ok then
         isLocked = data.locked == true
         render()
       end
@@ -192,35 +229,41 @@ local function checkLockStatus()
   end, 25000)
 end
 
-local function refreshStatus()
+local function refreshStatus(forceRender)
+  local prevEpoch = statusData and statusData.last_backup_epoch or nil
+  local prevStatus = statusData and statusData.status or nil
+  local prevState = serviceState
+
   loadStatusFile()
-  noctalia.runAsync("systemctl --user is-active " .. serviceName, function(res)
+
+  local newEpoch = statusData and statusData.last_backup_epoch or nil
+  local newStatus = statusData and statusData.status or nil
+  local statusChanged = (prevEpoch ~= newEpoch) or (prevStatus ~= newStatus)
+
+  noctalia.runAsync("systemctl --user is-active " .. shellQuote(serviceName), function(res)
     local out = (res and res.stdout) or ""
-    serviceState = out:gsub("%s+", "")
-    render()
+    local nextState = out:gsub("%s+", "")
+    if nextState == "" then
+      nextState = "unknown"
+    end
+    serviceState = nextState
+    if forceRender or statusChanged or (prevState ~= serviceState) then
+      render()
+    end
   end, 10000)
 end
 
 local function refreshLogs()
-  noctalia.runAsync("journalctl --user -u " .. serviceName .. " -n 14 --no-pager", function(res)
+  noctalia.runAsync("journalctl --user -u " .. shellQuote(serviceName) .. " -n 14 --no-pager", function(res)
     logLines = {}
     local out = (res and res.stdout) or ""
-    local foundLockInLog = false
     if out ~= "" then
       for line in out:gmatch("[^\r\n]+") do
         if not line:match("^%-%-%s+Boot") and not line:match("^%s*$") then
           table.insert(logLines, cleanLogLine(line))
         end
-        if line:find("already locked") or line:find("unable to create lock") then
-          foundLockInLog = true
-        end
       end
     end
-
-    if foundLockInLog then
-      isLocked = true
-    end
-
     render()
   end, 15000)
 end
@@ -228,7 +271,7 @@ end
 local function refreshAll()
   loadConfigFile()
   loadCachedSnapshots()
-  refreshStatus()
+  refreshStatus(true)
   refreshLogs()
   checkLockStatus()
 end
@@ -238,24 +281,24 @@ local function fetchCloudSnapshots()
     return
   end
   isFetchingSnapshots = true
-  statusMessage = "Fetching snapshots from Google Drive..."
+  statusMessage = tr("panel.fetching_snapshots")
   render()
 
   local scriptPath = getHelperScriptPath()
-  local cmd = 'python3 ' .. shellQuote(scriptPath) .. ' fetch-snapshots'
+  local cmd = "python3 " .. shellQuote(scriptPath) .. " fetch-snapshots"
 
   noctalia.runAsync(cmd, function(res)
     isFetchingSnapshots = false
     if res and res.stdout and res.stdout ~= "" then
       local ok, data = pcall(noctalia.json.decode, res.stdout)
-      if ok and data.ok then
+      if ok and type(data) == "table" and data.ok then
         statusMessage = string.format("Fetched %d snapshots.", data.count or 0)
         loadCachedSnapshots()
       else
-        statusMessage = "Failed to fetch cloud snapshots."
+        statusMessage = (ok and type(data) == "table" and data.error) or tr("panel.fetch_snapshots_failed")
       end
     else
-      statusMessage = "Snapshot query timed out."
+      statusMessage = tr("panel.fetch_snapshots_timeout")
     end
     render()
   end, 90000)
@@ -270,31 +313,34 @@ local function restoreSnapshot(snapshotId)
   render()
 
   local scriptPath = getHelperScriptPath()
-  local cmd = 'python3 ' .. shellQuote(scriptPath) .. ' restore ' .. shellQuote(snapshotId)
+  local cmd = "python3 " .. shellQuote(scriptPath) .. " restore " .. shellQuote(snapshotId)
 
   noctalia.runAsync(cmd, function(res)
     isWorking = false
     if res and res.stdout and res.stdout ~= "" then
       local ok, data = pcall(noctalia.json.decode, res.stdout)
-      if ok and data.ok then
-        statusMessage = data.message or "Restored successfully."
-        noctalia.notify("Restic Restore", data.message or "Snapshot restored safely.")
-        noctalia.runAsync('notify-send "Restic Restore" ' .. shellQuote(data.message or "Snapshot restored safely.") .. ' -a "Noctalia" 2>/dev/null || true')
+      if ok and type(data) == "table" and data.ok then
+        statusMessage = data.message or tr("panel.restore_ok")
+        notify("Restic Restore", statusMessage, false)
       else
-        local err = (data and data.error) or "Restore failed"
+        local err = (ok and type(data) == "table" and data.error) or tr("panel.restore_failed")
         statusMessage = err
-        noctalia.notifyError("Restic Restore", err)
-        noctalia.runAsync('notify-send "Restic Restore" ' .. shellQuote(err) .. ' -u critical -a "Noctalia" 2>/dev/null || true')
+        notify("Restic Restore", err, true)
       end
     else
-      statusMessage = "Restore command timed out."
-      noctalia.notifyError("Restic Restore", "Restore process timed out.")
+      statusMessage = tr("panel.restore_timeout")
+      notify("Restic Restore", statusMessage, true)
     end
     render()
   end, 240000)
 end
 
 local function saveAndApplySettings()
+  if isWorking then
+    return
+  end
+  isWorking = true
+
   local scriptPath = getHelperScriptPath()
 
   local sourcesList = {}
@@ -308,11 +354,15 @@ local function saveAndApplySettings()
     sourcesList = { "~/Personal" }
   end
 
-  local onCal = "*-*-* 03:00:00"
-  if cfgPreset == "daily_22" then
+  local onCal = (configData and configData.schedule and configData.schedule.on_calendar) or "*-*-* 03:00:00"
+  if cfgPreset == "daily_03" then
+    onCal = "*-*-* 03:00:00"
+  elseif cfgPreset == "daily_22" then
     onCal = "*-*-* 22:00:00"
   elseif cfgPreset == "every_6h" then
     onCal = "00/6:00:00"
+  elseif cfgPreset == "twice_daily" then
+    onCal = "*-*-* 03,15:00:00"
   elseif cfgPreset == "manual" then
     onCal = ""
   end
@@ -322,7 +372,7 @@ local function saveAndApplySettings()
     repository = cfgRepo ~= "" and cfgRepo or repository,
     password_command = cfgPwdCmd ~= "" and cfgPwdCmd or passwordCommand,
     sources = sourcesList,
-    excludes = (configData and configData.excludes) or { "**/.cache", "**/node_modules" },
+    excludes = (configData and configData.excludes) or DEFAULT_EXCLUDES,
     schedule = {
       preset = cfgPreset,
       on_calendar = onCal,
@@ -337,22 +387,28 @@ local function saveAndApplySettings()
   }
 
   local payload = noctalia.json.encode(newCfg)
-  local cmd = 'python3 ' .. shellQuote(scriptPath) .. ' set-config ' .. shellQuote(payload)
+  local cmd = "python3 " .. shellQuote(scriptPath) .. " set-config " .. shellQuote(payload)
 
-  statusMessage = "Saving settings & generating units..."
+  statusMessage = tr("panel.saving_config")
   render()
 
   noctalia.runAsync(cmd, function(res)
+    isWorking = false
     if res and res.stdout and res.stdout ~= "" then
       local ok, data = pcall(noctalia.json.decode, res.stdout)
-      if ok and data.ok then
+      if ok and type(data) == "table" and data.ok then
         statusMessage = tr("panel.config_saved")
-        noctalia.notify("Restic Settings", tr("panel.config_saved"))
-        noctalia.runAsync('notify-send "Restic Settings" "Settings saved & systemd units re-applied!" -a "Noctalia" 2>/dev/null || true')
+        notify("Restic Settings", statusMessage, false)
         loadConfigFile()
+        checkLockStatus()
       else
-        statusMessage = "Failed to apply settings."
+        local err = (ok and type(data) == "table" and data.error) or tr("panel.config_save_failed")
+        statusMessage = err
+        notify("Restic Settings", err, true)
       end
+    else
+      statusMessage = tr("panel.config_save_timeout")
+      notify("Restic Settings", statusMessage, true)
     end
     render()
   end, 15000)
@@ -361,14 +417,13 @@ end
 local function triggerBackup()
   statusMessage = tr("panel.backup_started")
   render()
-  noctalia.runAsync("systemctl --user start --no-block " .. serviceName, function(res)
+  noctalia.runAsync("systemctl --user start --no-block " .. shellQuote(serviceName), function(res)
     if res and res.exitCode == 0 then
-      noctalia.notify(tr("panel.title"), tr("panel.backup_started"))
-      noctalia.runAsync('notify-send "Restic Cloud Backup" "Backup started successfully." -a "Noctalia" 2>/dev/null || true')
+      notify(tr("panel.title"), tr("panel.backup_started"), false)
     else
-      local err = (res and res.stderr ~= "") and res.stderr or "Failed to start backup service"
-      noctalia.notifyError(tr("panel.title"), err)
-      noctalia.runAsync('notify-send "Restic Cloud Backup" ' .. shellQuote(err) .. ' -u critical -a "Noctalia" 2>/dev/null || true')
+      local err = (res and res.stderr ~= "") and res.stderr or tr("panel.backup_start_failed")
+      statusMessage = err
+      notify(tr("panel.title"), err, true)
     end
     refreshAll()
   end, 5000)
@@ -379,25 +434,31 @@ local function unlockRepo()
     return
   end
   isWorking = true
-  statusMessage = "Unlocking repository..."
+  statusMessage = tr("panel.unlocking")
   render()
 
-  local cmd = "restic unlock -r " .. shellQuote(repository) .. " --password-command " .. shellQuote(passwordCommand)
+  local scriptPath = getHelperScriptPath()
+  local cmd = "python3 " .. shellQuote(scriptPath) .. " unlock"
+
   noctalia.runAsync(cmd, function(res)
     isWorking = false
-    if res and res.exitCode == 0 then
-      isLocked = false
-      statusMessage = tr("panel.unlocked_ok")
-      noctalia.notify(tr("panel.title"), tr("panel.unlocked_ok"))
-      noctalia.runAsync('notify-send "Restic Cloud Backup" "Repository unlocked successfully!" -a "Noctalia" 2>/dev/null || true')
+    if res and res.stdout and res.stdout ~= "" then
+      local ok, data = pcall(noctalia.json.decode, res.stdout)
+      if ok and type(data) == "table" and data.ok then
+        isLocked = false
+        statusMessage = tr("panel.unlocked_ok")
+        notify(tr("panel.title"), statusMessage, false)
+      else
+        local err = (ok and type(data) == "table" and data.error) or tr("panel.unlock_failed")
+        statusMessage = err
+        notify(tr("panel.title"), err, true)
+      end
     else
-      statusMessage = tr("panel.unlock_failed")
-      local err = (res and res.stderr ~= "") and res.stderr or tr("panel.unlock_failed")
-      noctalia.notifyError(tr("panel.title"), err)
-      noctalia.runAsync('notify-send "Restic Cloud Backup" ' .. shellQuote(err) .. ' -u critical -a "Noctalia" 2>/dev/null || true')
+      statusMessage = tr("panel.unlock_timeout")
+      notify(tr("panel.title"), statusMessage, true)
     end
     refreshAll()
-  end, 60000)
+  end, 65000)
 end
 
 local function pruneRepo()
@@ -408,7 +469,7 @@ local function pruneRepo()
   if not pruneArmed then
     pruneArmed = true
     pruneArmedTicks = 0
-    statusMessage = "Click Confirm to prune unneeded snapshots, or Cancel"
+    statusMessage = tr("panel.prune_confirm_prompt")
     render()
     return
   end
@@ -418,23 +479,27 @@ local function pruneRepo()
   statusMessage = tr("panel.prune_started")
   render()
 
-  local cmd = "restic forget -r " .. shellQuote(repository)
-    .. " --password-command " .. shellQuote(passwordCommand)
-    .. " --keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune"
+  local scriptPath = getHelperScriptPath()
+  local cmd = "python3 " .. shellQuote(scriptPath) .. " prune"
+
   noctalia.runAsync(cmd, function(res)
     isWorking = false
-    if res and res.exitCode == 0 then
-      statusMessage = tr("panel.prune_done")
-      noctalia.notify(tr("panel.title"), tr("panel.prune_done"))
-      noctalia.runAsync('notify-send "Restic Cloud Backup" "Pruning finished successfully." -a "Noctalia" 2>/dev/null || true')
+    if res and res.stdout and res.stdout ~= "" then
+      local ok, data = pcall(noctalia.json.decode, res.stdout)
+      if ok and type(data) == "table" and data.ok then
+        statusMessage = tr("panel.prune_done")
+        notify(tr("panel.title"), statusMessage, false)
+      else
+        local err = (ok and type(data) == "table" and data.error) or tr("panel.prune_failed")
+        statusMessage = err
+        notify(tr("panel.title"), err, true)
+      end
     else
-      statusMessage = tr("panel.prune_failed")
-      local err = (res and res.stderr ~= "") and res.stderr or tr("panel.prune_failed")
-      noctalia.notifyError(tr("panel.title"), err)
-      noctalia.runAsync('notify-send "Restic Cloud Backup" ' .. shellQuote(err) .. ' -u critical -a "Noctalia" 2>/dev/null || true')
+      statusMessage = tr("panel.prune_timeout")
+      notify(tr("panel.title"), statusMessage, true)
     end
     refreshAll()
-  end, 90000)
+  end, 185000)
 end
 
 local function cancelPrune()
@@ -536,7 +601,7 @@ function render()
       ui.row({ paddingH = 8, paddingV = 4, align = "center", gap = 6 }, {
         ui.glyph({ name = "lock", size = 14, color = "error" }),
         ui.label({
-          text = "Repository is locked. Click 'Unlock Repo' to clear the lock.",
+          text = tr("panel.repo_locked_banner"),
           fontSize = 11,
           color = "error",
           flexGrow = 1,
@@ -562,7 +627,7 @@ function render()
     local overviewItems = {}
     local stats = getBackupStats()
 
-    -- 2x2 Visual Stat Cards Grid (100% dynamic from snapshots)
+    -- 2x2 Visual Stat Cards Grid (dynamic from snapshots)
     local statCard1 = ui.column({ gap = 2, flexGrow = 1 }, {
       ui.row({ gap = 4, align = "center" }, {
         ui.glyph({ name = "database", size = 12, color = "primary" }),
@@ -624,13 +689,14 @@ function render()
       table.insert(overviewItems, ui.separator())
     end
 
-    -- Target & Last Backup Info
+    -- Target & Last Backup Info (prefer authoritative config.json repository)
+    local displayRepo = (configData and configData.repository) or repository
     table.insert(
       overviewItems,
       ui.row({ gap = 6, align = "center" }, {
         ui.glyph({ name = "cloud", size = 13, color = "on_surface_variant" }),
         ui.label({
-          text = repository,
+          text = displayRepo,
           fontSize = 11,
           color = "on_surface_variant",
           flexGrow = 1,
@@ -639,7 +705,7 @@ function render()
       })
     )
 
-    local lastRunStr = (statusData and statusData.last_backup_time) or "Never recorded"
+    local lastRunStr = (statusData and statusData.last_backup_time) or tr("panel.never_recorded")
     table.insert(
       overviewItems,
       ui.row({ gap = 6, align = "center" }, {
@@ -744,7 +810,7 @@ function render()
           flexGrow = 1,
         }),
         ui.button({
-          text = isFetchingSnapshots and "Fetching..." or tr("panel.btn_fetch_snapshots"),
+          text = isFetchingSnapshots and tr("panel.fetching_short") or tr("panel.btn_fetch_snapshots"),
           glyph = "refresh",
           variant = "ghost",
           fontSize = 11,
@@ -806,7 +872,7 @@ function render()
       table.insert(
         logItems,
         ui.label({
-          text = "No recent logs",
+          text = tr("panel.no_logs"),
           fontSize = 11,
           color = "on_surface_variant",
         })
@@ -856,7 +922,10 @@ function render()
     )
 
     -- Password Command input
-    table.insert(settingsItems, ui.label({ text = "Password Command", fontSize = 11, color = "on_surface_variant" }))
+    table.insert(
+      settingsItems,
+      ui.label({ text = tr("panel.password_cmd_label"), fontSize = 11, color = "on_surface_variant" })
+    )
     table.insert(
       settingsItems,
       ui.input({
@@ -869,7 +938,10 @@ function render()
     )
 
     -- Sources input
-    table.insert(settingsItems, ui.label({ text = tr("panel.settings_sources"), fontSize = 11, color = "on_surface_variant" }))
+    table.insert(
+      settingsItems,
+      ui.label({ text = tr("panel.settings_sources"), fontSize = 11, color = "on_surface_variant" })
+    )
     table.insert(
       settingsItems,
       ui.input({
@@ -882,7 +954,10 @@ function render()
     )
 
     -- Schedule presets
-    table.insert(settingsItems, ui.label({ text = tr("panel.settings_schedule"), fontSize = 11, color = "on_surface_variant" }))
+    table.insert(
+      settingsItems,
+      ui.label({ text = tr("panel.settings_schedule"), fontSize = 11, color = "on_surface_variant" })
+    )
     local schedButtons = {
       ui.button({
         text = tr("panel.schedule_daily_03"),
@@ -963,13 +1038,14 @@ end
 
 function update()
   noctalia.setUpdateInterval(2500)
+  local disarmed = false
   if pruneArmed then
     pruneArmedTicks += 1
     if pruneArmedTicks >= 4 then
       pruneArmed = false
       statusMessage = ""
-      render()
+      disarmed = true
     end
   end
-  refreshStatus()
+  refreshStatus(disarmed)
 end

@@ -3,20 +3,22 @@
 Management & Generator Engine for Noctalia Restic Plugin (firo1919/restic).
 Features:
 - Reads/writes standard XDG configuration (~/.config/noctalia-restic/config.json)
-- Dynamically generates ~/.local/share/noctalia-restic/runner.sh with notify-send alerts
+- Dynamically generates ~/.local/share/noctalia-restic/runner.sh with exit-code tracking
 - Dynamically generates and manages systemd units (~/.config/systemd/user/noctalia-restic.{service,timer})
 - Caches cloud snapshots and performs safe non-destructive restores into ~/Restored/
 - Tracks zero-network status in ~/.local/state/noctalia-restic/status.json
-- Detects repository locks locally and via cloud query
+- Queries repository locks and performs unlock/prune actions using unified config
 """
 
-import sys
-import shlex
-import os
+import copy
 import json
-import time
-import shutil
+import os
+import re
+import shlex
 import subprocess
+import sys
+import tempfile
+import time
 
 CONFIG_DIR = os.path.expanduser("~/.config/noctalia-restic")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
@@ -71,40 +73,176 @@ SCHEDULE_PRESETS = {
     "manual": ""
 }
 
-def load_config():
+SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
+def _atomic_write(path, content, mode=0o600):
+    """Write content atomically to path using a temp file in the same directory."""
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _systemd_quote(path):
+    """Quote a path for systemd unit directives such as ExecStart=."""
+    if any(ch in path for ch in ("\n", "\r", "\0")):
+        raise ValueError("Path contains invalid control characters")
+    escaped = path.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _require_single_line(value, field_name):
+    """Validate that a string contains no newline or NUL characters."""
+    if not isinstance(value, str):
+        raise ValueError(f"'{field_name}' must be a string")
+    if any(ch in value for ch in ("\n", "\r", "\0")):
+        raise ValueError(f"'{field_name}' contains invalid control characters")
+    return value
+
+
+def _require_non_negative_int(value, field_name):
+    """Validate and coerce an integer >= 0 (rejecting booleans)."""
+    if isinstance(value, bool):
+        raise ValueError(f"'{field_name}' must be an integer")
+    try:
+        ival = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"'{field_name}' must be an integer") from exc
+    if ival < 0:
+        raise ValueError(f"'{field_name}' must be >= 0")
+    return ival
+
+
+def validate_and_normalize_config(raw_cfg):
+    """Validate user config and fill missing defaults without mutating input."""
+    if not isinstance(raw_cfg, dict):
+        raise ValueError("Configuration must be a JSON object")
+
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    cfg["version"] = _require_non_negative_int(raw_cfg.get("version", 1), "version")
+    cfg["repository"] = _require_single_line(
+        raw_cfg.get("repository", DEFAULT_CONFIG["repository"]), "repository"
+    ).strip()
+    cfg["password_command"] = _require_single_line(
+        raw_cfg.get("password_command", DEFAULT_CONFIG["password_command"]),
+        "password_command",
+    ).strip()
+
+    raw_sources = raw_cfg.get("sources", DEFAULT_CONFIG["sources"])
+    if not isinstance(raw_sources, list):
+        raise ValueError("'sources' must be a list of paths")
+    sources = [_require_single_line(s, "sources[]").strip() for s in raw_sources]
+    sources = [s for s in sources if s]
+    if not sources:
+        raise ValueError("'sources' must contain at least one backup path")
+    cfg["sources"] = sources
+
+    raw_excludes = raw_cfg.get("excludes", DEFAULT_CONFIG["excludes"])
+    if not isinstance(raw_excludes, list):
+        raise ValueError("'excludes' must be a list of patterns")
+    cfg["excludes"] = [
+        _require_single_line(e, "excludes[]").strip()
+        for e in raw_excludes
+        if isinstance(e, str) and e.strip()
+    ]
+
+    raw_sched = raw_cfg.get("schedule", {})
+    if not isinstance(raw_sched, dict):
+        raise ValueError("'schedule' must be an object")
+    preset = _require_single_line(
+        raw_sched.get("preset", DEFAULT_CONFIG["schedule"]["preset"]), "schedule.preset"
+    ).strip()
+    if preset in SCHEDULE_PRESETS:
+        on_calendar = SCHEDULE_PRESETS[preset]
+    else:
+        on_calendar = _require_single_line(
+            raw_sched.get("on_calendar", ""), "schedule.on_calendar"
+        ).strip()
+    cfg["schedule"] = {
+        "preset": preset,
+        "on_calendar": on_calendar,
+        "persistent": bool(raw_sched.get("persistent", True)),
+    }
+
+    raw_ret = raw_cfg.get("retention", {})
+    if not isinstance(raw_ret, dict):
+        raise ValueError("'retention' must be an object")
+    cfg["retention"] = {
+        "keep_daily": _require_non_negative_int(
+            raw_ret.get("keep_daily", DEFAULT_CONFIG["retention"]["keep_daily"]),
+            "retention.keep_daily",
+        ),
+        "keep_weekly": _require_non_negative_int(
+            raw_ret.get("keep_weekly", DEFAULT_CONFIG["retention"]["keep_weekly"]),
+            "retention.keep_weekly",
+        ),
+        "keep_monthly": _require_non_negative_int(
+            raw_ret.get("keep_monthly", DEFAULT_CONFIG["retention"]["keep_monthly"]),
+            "retention.keep_monthly",
+        ),
+        "auto_prune": bool(raw_ret.get("auto_prune", False)),
+    }
+
+    return cfg
+
+
+def load_config(strict=False):
+    """Load config from disk. Never overwrites a corrupt existing config file."""
     os.makedirs(CONFIG_DIR, exist_ok=True)
     if os.path.isfile(CONFIG_FILE):
         try:
-            with open(CONFIG_FILE) as f:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
                 data = json.load(f)
-            for k, v in DEFAULT_CONFIG.items():
-                if k not in data:
-                    data[k] = v
-            return data
-        except Exception:
-            pass
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(DEFAULT_CONFIG, f, indent=2)
-    return DEFAULT_CONFIG
+            return validate_and_normalize_config(data)
+        except Exception as exc:
+            if strict:
+                raise ValueError(f"Invalid config file '{CONFIG_FILE}': {exc}") from exc
+            print(
+                f"Warning: failed to load '{CONFIG_FILE}' ({exc}); using defaults in memory.",
+                file=sys.stderr,
+            )
+            return copy.deepcopy(DEFAULT_CONFIG)
+
+    default_cfg = copy.deepcopy(DEFAULT_CONFIG)
+    save_config(default_cfg)
+    return default_cfg
+
 
 def save_config(cfg_data):
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(cfg_data, f, indent=2)
+    """Validate and atomically persist configuration."""
+    normalized = validate_and_normalize_config(cfg_data)
+    _atomic_write(CONFIG_FILE, json.dumps(normalized, indent=2) + "\n", mode=0o600)
+    return normalized
+
 
 def generate_runner_script(cfg):
+    """Generate the locked-down bash runner script with reliable exit tracking."""
+    cfg = validate_and_normalize_config(cfg)
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(STATE_DIR, exist_ok=True)
 
-    sources_str = " ".join([shlex.quote(os.path.expanduser(s)) for s in cfg.get("sources", [])])
-    excludes_args = " ".join([f'--exclude={shlex.quote(e)}' for e in cfg.get("excludes", [])])
+    sources_str = " ".join(shlex.quote(os.path.expanduser(s)) for s in cfg["sources"])
+    excludes_args = " ".join(f"--exclude={shlex.quote(e)}" for e in cfg["excludes"])
 
-    retention = cfg.get("retention", {})
-    keep_daily = retention.get("keep_daily", 7)
-    keep_weekly = retention.get("keep_weekly", 4)
-    keep_monthly = retention.get("keep_monthly", 6)
-    auto_prune = retention.get("auto_prune", False)
-    prune_flag = "--prune" if auto_prune else ""
+    retention = cfg["retention"]
+    keep_daily = retention["keep_daily"]
+    keep_weekly = retention["keep_weekly"]
+    keep_monthly = retention["keep_monthly"]
+    prune_flag = "--prune" if retention["auto_prune"] else ""
 
     content = f"""#!/usr/bin/env bash
 # Auto-generated by Noctalia Restic Plugin on {time.strftime('%Y-%m-%d %H:%M:%S')}
@@ -112,21 +250,30 @@ def generate_runner_script(cfg):
 set -uo pipefail
 umask 077
 
-export RESTIC_REPOSITORY={shlex.quote(cfg.get('repository', ''))}
-export RESTIC_PASSWORD_COMMAND={shlex.quote(cfg.get('password_command', ''))}
+export RESTIC_REPOSITORY={shlex.quote(cfg['repository'])}
+export RESTIC_PASSWORD_COMMAND={shlex.quote(cfg['password_command'])}
 
-MANAGE_SCRIPT="{SCRIPT_PATH}"
+MANAGE_SCRIPT={shlex.quote(SCRIPT_PATH)}
+STATUS_RECORDED=0
 
 record_status() {{
   local exit_code=$?
-  python3 "$MANAGE_SCRIPT" record-status "$exit_code" 2>/dev/null || true
+  if [ "$STATUS_RECORDED" -eq 0 ]; then
+    STATUS_RECORDED=1
+    python3 "$MANAGE_SCRIPT" record-status "$exit_code" >/dev/null || true
+  fi
 }}
 trap record_status EXIT
 
-echo "Starting Noctalia Restic Backup: {time.strftime('%Y-%m-%d %H:%M:%S')}"
+echo "Starting Noctalia Restic Backup: $(date '+%Y-%m-%d %H:%M:%S')"
 
 # Execute backup
 restic backup {excludes_args} {sources_str}
+backup_rc=$?
+if [ "$backup_rc" -ne 0 ]; then
+  echo "Restic backup failed with exit code $backup_rc" >&2
+  exit "$backup_rc"
+fi
 
 # Apply retention policy
 restic forget \\
@@ -134,14 +281,20 @@ restic forget \\
   --keep-weekly {keep_weekly} \\
   --keep-monthly {keep_monthly} \\
   {prune_flag}
+forget_rc=$?
+if [ "$forget_rc" -ne 0 ]; then
+  echo "Restic forget failed with exit code $forget_rc" >&2
+  exit "$forget_rc"
+fi
 
-echo "Finished Noctalia Restic Backup: $(date)"
+echo "Finished Noctalia Restic Backup: $(date '+%Y-%m-%d %H:%M:%S')"
 """
-    with open(RUNNER_SCRIPT, "w") as f:
-        f.write(content)
-    os.chmod(RUNNER_SCRIPT, 0o755)
+    _atomic_write(RUNNER_SCRIPT, content, mode=0o700)
+
 
 def generate_systemd_units(cfg):
+    """Generate user systemd service and timer units and reload daemon."""
+    cfg = validate_and_normalize_config(cfg)
     os.makedirs(SYSTEMD_DIR, exist_ok=True)
 
     service_content = f"""[Unit]
@@ -152,17 +305,17 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart={RUNNER_SCRIPT}
+ExecStart={_systemd_quote(RUNNER_SCRIPT)}
 Nice=19
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 """
-    with open(SERVICE_FILE, "w") as f:
-        f.write(service_content)
+    _atomic_write(SERVICE_FILE, service_content, mode=0o644)
 
-    schedule = cfg.get("schedule", {})
-    on_calendar = schedule.get("on_calendar", "*-*-* 03:00:00")
-    preset = schedule.get("preset", "daily_03")
+    schedule = cfg["schedule"]
+    on_calendar = schedule["on_calendar"]
+    preset = schedule["preset"]
+    persistent = "true" if schedule.get("persistent", True) else "false"
 
     if preset != "manual" and on_calendar:
         timer_content = f"""[Unit]
@@ -171,24 +324,44 @@ Description=Run Noctalia Restic Backup Periodically
 [Timer]
 OnCalendar={on_calendar}
 RandomizedDelaySec=10m
-Persistent=true
+Persistent={persistent}
 
 [Install]
 WantedBy=timers.target
 """
-        with open(TIMER_FILE, "w") as f:
-            f.write(timer_content)
+        _atomic_write(TIMER_FILE, timer_content, mode=0o644)
 
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "--user", "enable", "--now", "noctalia-restic.timer"], check=True)
+        subprocess.run(
+            ["systemctl", "--user", "daemon-reload"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["systemctl", "--user", "enable", "--now", "noctalia-restic.timer"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
     else:
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "--user", "disable", "--now", "noctalia-restic.timer"], stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ["systemctl", "--user", "disable", "--now", "noctalia-restic.timer"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
         if os.path.exists(TIMER_FILE):
             os.remove(TIMER_FILE)
+        subprocess.run(
+            ["systemctl", "--user", "daemon-reload"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
 
 def cmd_record_status(exit_code_str):
-    exit_code = 0
+    """Record the backup run exit status atomically and send desktop alert."""
     try:
         exit_code = int(exit_code_str)
     except ValueError:
@@ -205,41 +378,57 @@ def cmd_record_status(exit_code_str):
         "status": status,
         "exit_code": exit_code,
         "repository": cfg.get("repository", ""),
-        "sources": cfg.get("sources", [])
+        "sources": cfg.get("sources", []),
     }
 
-    with open(STATUS_FILE, "w") as f:
-        json.dump(status_data, f, indent=2)
+    _atomic_write(STATUS_FILE, json.dumps(status_data, indent=2) + "\n", mode=0o600)
 
     if exit_code == 0:
         subprocess.run(
             ["notify-send", "Restic Cloud Backup", "Backup completed successfully.", "-a", "Noctalia"],
-            stderr=subprocess.DEVNULL
+            check=False,
+            capture_output=True,
         )
-        # Refresh snapshot cache in background
+        # Refresh snapshot cache quietly without polluting stdout
         try:
-            cmd_fetch_snapshots()
+            cmd_fetch_snapshots(emit_stdout=False)
         except Exception:
             pass
     else:
         subprocess.run(
-            ["notify-send", "Restic Cloud Backup", f"Backup failed (exit code {exit_code})! Check journal logs.", "-u", "critical", "-a", "Noctalia"],
-            stderr=subprocess.DEVNULL
+            [
+                "notify-send",
+                "Restic Cloud Backup",
+                f"Backup failed (exit code {exit_code})! Check journal logs.",
+                "-u",
+                "critical",
+                "-a",
+                "Noctalia",
+            ],
+            check=False,
+            capture_output=True,
         )
 
-def cmd_install():
-    cfg = load_config()
-    generate_runner_script(cfg)
-    generate_systemd_units(cfg)
-    print(json.dumps({
-        "ok": True,
-        "message": "Runner script and systemd units generated and enabled successfully.",
-        "runner": RUNNER_SCRIPT,
-        "service": SERVICE_FILE,
-        "timer": TIMER_FILE
-    }))
 
-def cmd_fetch_snapshots():
+def cmd_install():
+    """Generate runner script and systemd units from current configuration."""
+    try:
+        cfg = load_config(strict=True)
+        generate_runner_script(cfg)
+        generate_systemd_units(cfg)
+        print(json.dumps({
+            "ok": True,
+            "message": "Runner script and systemd units generated and enabled successfully.",
+            "runner": RUNNER_SCRIPT,
+            "service": SERVICE_FILE,
+            "timer": TIMER_FILE,
+        }))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+
+
+def cmd_fetch_snapshots(emit_stdout=True):
+    """Fetch snapshots JSON from restic and cache locally."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     cfg = load_config()
     repo = cfg.get("repository", "")
@@ -249,41 +438,54 @@ def cmd_fetch_snapshots():
         "restic", "snapshots",
         "-r", repo,
         "--password-command", pwd_cmd,
-        "--json"
+        "--json",
     ]
 
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if res.returncode == 0:
-            data = json.loads(res.stdout)
-            with open(SNAPSHOTS_CACHE, "w") as f:
-                json.dump(data, f, indent=2)
-            print(json.dumps({"ok": True, "count": len(data), "cached_at": int(time.time())}))
-            return
-        else:
-            print(json.dumps({"ok": False, "error": res.stderr.strip()}))
-            return
+            data = json.loads(res.stdout) or []
+            if not isinstance(data, list):
+                raise ValueError("Unexpected non-list JSON from restic snapshots")
+            _atomic_write(SNAPSHOTS_CACHE, json.dumps(data, indent=2) + "\n", mode=0o600)
+            if emit_stdout:
+                print(json.dumps({"ok": True, "count": len(data), "cached_at": int(time.time())}))
+            return True
+        if emit_stdout:
+            err = res.stderr.strip() or f"restic snapshots exited with code {res.returncode}"
+            print(json.dumps({"ok": False, "error": err}))
+        return False
     except Exception as e:
-        print(json.dumps({"ok": False, "error": str(e)}))
+        if emit_stdout:
+            print(json.dumps({"ok": False, "error": str(e)}))
+        return False
+
 
 def cmd_restore(snapshot_id):
-    if not snapshot_id:
-        print(json.dumps({"ok": False, "error": "Missing snapshot ID"}))
+    """Restore a snapshot non-destructively into ~/Restored/<timestamp>-<id>/."""
+    snapshot_id = (snapshot_id or "").strip()
+    if not snapshot_id or not SNAPSHOT_ID_RE.match(snapshot_id):
+        print(json.dumps({"ok": False, "error": "Invalid or missing snapshot ID"}))
         return
 
     cfg = load_config()
     repo = cfg.get("repository", "")
     pwd_cmd = cfg.get("password_command", "")
 
-    timestamp_str = time.strftime("%Y-%m-%d-%H%M")
-    target_dir = os.path.expanduser(f"~/Restored/{timestamp_str}-{snapshot_id[:8]}")
+    timestamp_str = time.strftime("%Y-%m-%d-%H%M%S")
+    base_dir = os.path.expanduser(f"~/Restored/{timestamp_str}-{snapshot_id[:8]}")
+    target_dir = base_dir
+    suffix = 1
+    while os.path.exists(target_dir):
+        target_dir = f"{base_dir}-{suffix}"
+        suffix += 1
     os.makedirs(target_dir, exist_ok=True)
 
     cmd = [
         "restic", "restore", snapshot_id,
         "--target", target_dir,
         "-r", repo,
-        "--password-command", pwd_cmd
+        "--password-command", pwd_cmd,
     ]
 
     try:
@@ -293,64 +495,121 @@ def cmd_restore(snapshot_id):
                 "ok": True,
                 "snapshot_id": snapshot_id,
                 "target": target_dir,
-                "message": f"Snapshot #{snapshot_id[:8]} restored safely to {target_dir}"
+                "message": f"Snapshot #{snapshot_id[:8]} restored safely to {target_dir}",
             }))
         else:
-            print(json.dumps({"ok": False, "error": res.stderr.strip()}))
+            err = res.stderr.strip() or f"restic restore exited with code {res.returncode}"
+            print(json.dumps({"ok": False, "error": err}))
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)}))
 
-def cmd_check_lock():
-    try:
-        j = subprocess.run(
-            ["journalctl", "--user", "-u", "noctalia-restic.service", "-n", "15", "--no-pager"],
-            capture_output=True,
-            text=True,
-            timeout=2
-        )
-        if "already locked" in j.stdout or "unable to create lock" in j.stdout:
-            print(json.dumps({"ok": True, "locked": True, "reason": "Repository lock error detected in recent logs"}))
-            return
-    except Exception:
-        pass
 
+def cmd_check_lock():
+    """Query the repository directly for active restic lock files."""
     cfg = load_config()
     repo = cfg.get("repository", "")
     pwd_cmd = cfg.get("password_command", "")
     cmd = ["restic", "list", "locks", "-r", repo, "--password-command", pwd_cmd]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-        locks = [line.strip() for line in res.stdout.splitlines() if line.strip() and not line.startswith("repository ")]
+        if res.returncode != 0:
+            err = res.stderr.strip() or f"restic list locks exited with code {res.returncode}"
+            print(json.dumps({"ok": False, "locked": False, "error": err}))
+            return
+        locks = [
+            line.strip()
+            for line in res.stdout.splitlines()
+            if line.strip() and not line.startswith("repository ")
+        ]
         is_locked = len(locks) > 0
         print(json.dumps({"ok": True, "locked": is_locked, "locks": locks}))
     except Exception as e:
         print(json.dumps({"ok": False, "locked": False, "error": str(e)}))
 
+
+def cmd_unlock():
+    """Remove stale repository locks using the configured repository."""
+    cfg = load_config()
+    repo = cfg.get("repository", "")
+    pwd_cmd = cfg.get("password_command", "")
+    cmd = ["restic", "unlock", "-r", repo, "--password-command", pwd_cmd]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if res.returncode == 0:
+            print(json.dumps({"ok": True, "message": "Repository unlocked successfully!"}))
+        else:
+            err = res.stderr.strip() or f"restic unlock exited with code {res.returncode}"
+            print(json.dumps({"ok": False, "error": err}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+
+
+def cmd_prune():
+    """Apply configured retention policy and prune unreferenced data."""
+    cfg = load_config()
+    repo = cfg.get("repository", "")
+    pwd_cmd = cfg.get("password_command", "")
+    ret = cfg["retention"]
+
+    cmd = [
+        "restic", "forget",
+        "-r", repo,
+        "--password-command", pwd_cmd,
+        "--keep-daily", str(ret["keep_daily"]),
+        "--keep-weekly", str(ret["keep_weekly"]),
+        "--keep-monthly", str(ret["keep_monthly"]),
+        "--prune",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if res.returncode == 0:
+            print(json.dumps({"ok": True, "message": "Pruning finished successfully."}))
+        else:
+            err = res.stderr.strip() or f"restic forget --prune exited with code {res.returncode}"
+            print(json.dumps({"ok": False, "error": err}))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+
+
 def cmd_status():
+    """Read local status.json if present."""
     if os.path.isfile(STATUS_FILE):
         try:
-            with open(STATUS_FILE) as f:
+            with open(STATUS_FILE, encoding="utf-8") as f:
                 data = json.load(f)
-            data["ok"] = True
-            print(json.dumps(data))
-            return
+            if isinstance(data, dict):
+                data["ok"] = True
+                print(json.dumps(data))
+                return
         except Exception:
             pass
     print(json.dumps({"ok": False, "error": "No status file found"}))
 
+
 def cmd_get_config():
+    """Print current configuration JSON."""
     cfg = load_config()
     print(json.dumps(cfg))
 
+
 def cmd_set_config(raw_json):
+    """Validate, persist, and apply new configuration and systemd units."""
     try:
         data = json.loads(raw_json)
-        save_config(data)
-        generate_runner_script(data)
-        generate_systemd_units(data)
-        print(json.dumps({"ok": True, "message": "Configuration updated and systemd units re-applied."}))
+        normalized = validate_and_normalize_config(data)
+        save_config(normalized)
+        generate_runner_script(normalized)
+        generate_systemd_units(normalized)
+        print(json.dumps({
+            "ok": True,
+            "message": "Configuration updated and systemd units re-applied.",
+        }))
+    except subprocess.CalledProcessError as e:
+        err = (e.stderr or e.stdout or str(e)).strip()
+        print(json.dumps({"ok": False, "error": f"systemctl failed: {err}"}))
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)}))
+
 
 def main():
     if len(sys.argv) < 2:
@@ -370,6 +629,10 @@ def main():
         cmd_restore(sid)
     elif subcmd == "check-lock":
         cmd_check_lock()
+    elif subcmd == "unlock":
+        cmd_unlock()
+    elif subcmd == "prune":
+        cmd_prune()
     elif subcmd == "status":
         cmd_status()
     elif subcmd == "get-config":
@@ -380,6 +643,7 @@ def main():
     else:
         print(json.dumps({"ok": False, "error": f"Unknown command '{subcmd}'"}))
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
