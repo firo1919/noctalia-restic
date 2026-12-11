@@ -651,6 +651,19 @@ function render()
         }),
       })
     )
+  elseif statusData and statusData.status == "failed" and type(statusData.last_error) == "string" and statusData.last_error ~= "" then
+    table.insert(
+      children,
+      ui.row({ paddingH = 8, paddingV = 4, align = "center", gap = 6 }, {
+        ui.glyph({ name = "alert-triangle", size = 14, color = "error" }),
+        ui.label({
+          text = statusData.last_error,
+          fontSize = 11,
+          color = "error",
+          flexGrow = 1,
+        }),
+      })
+    )
   elseif stale then
     table.insert(
       children,

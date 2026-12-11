@@ -256,12 +256,13 @@ export RESTIC_PASSWORD_COMMAND={shlex.quote(cfg['password_command'])}
 
 MANAGE_SCRIPT={shlex.quote(SCRIPT_PATH)}
 STATUS_RECORDED=0
+LAST_ERROR=""
 
 record_status() {{
   local exit_code=$?
   if [ "$STATUS_RECORDED" -eq 0 ]; then
     STATUS_RECORDED=1
-    python3 "$MANAGE_SCRIPT" record-status "$exit_code" >/dev/null || true
+    python3 "$MANAGE_SCRIPT" record-status "$exit_code" "$LAST_ERROR" >/dev/null || true
   fi
 }}
 trap record_status EXIT
@@ -277,6 +278,12 @@ if command -v flock >/dev/null 2>&1; then
     exit 1
   fi
 fi
+
+if ! LAST_ERROR=$(python3 "$MANAGE_SCRIPT" preflight --plain 2>&1); then
+  echo "Preflight check failed: $LAST_ERROR" >&2
+  exit 1
+fi
+LAST_ERROR=""
 
 # Execute backup
 restic backup --retry-lock 2m {excludes_args} {sources_str}
@@ -380,7 +387,51 @@ WantedBy=timers.target
         )
 
 
-def cmd_record_status(exit_code_str):
+def cmd_preflight(plain=False):
+    """Verify source paths exist and password_command succeeds without logging secrets."""
+    cfg = load_config()
+    missing = [s for s in cfg.get("sources", []) if not os.path.exists(os.path.expanduser(s))]
+    existing = [s for s in cfg.get("sources", []) if os.path.exists(os.path.expanduser(s))]
+    if not existing:
+        msg = f"No configured backup sources exist: {', '.join(missing)}"
+        if plain:
+            print(msg, file=sys.stderr)
+        else:
+            print(json.dumps({"ok": False, "error": msg}))
+        sys.exit(1)
+
+    pwd_cmd = cfg.get("password_command", "").strip()
+    if pwd_cmd:
+        try:
+            res = subprocess.run(
+                pwd_cmd,
+                shell=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode != 0:
+                detail = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else f"exit code {res.returncode}"
+                msg = f"Password command failed (unlock password provider? {detail})"
+                if plain:
+                    print(msg, file=sys.stderr)
+                else:
+                    print(json.dumps({"ok": False, "error": msg}))
+                sys.exit(1)
+        except Exception as exc:
+            msg = f"Password command failed: {exc}"
+            if plain:
+                print(msg, file=sys.stderr)
+            else:
+                print(json.dumps({"ok": False, "error": msg}))
+            sys.exit(1)
+
+    if not plain:
+        print(json.dumps({"ok": True, "missing_sources": missing}))
+
+
+def cmd_record_status(exit_code_str, error_message=""):
     """Record the backup run exit status atomically and send desktop alert."""
     try:
         exit_code = int(exit_code_str)
@@ -389,9 +440,11 @@ def cmd_record_status(exit_code_str):
 
     cfg = load_config()
     os.makedirs(STATE_DIR, exist_ok=True)
+    clean_error = (error_message or "").strip()
 
     if exit_code == 0:
         status = "success"
+        clean_error = ""
     elif exit_code == 3:
         status = "warning"
     else:
@@ -402,6 +455,7 @@ def cmd_record_status(exit_code_str):
         "last_backup_time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "status": status,
         "exit_code": exit_code,
+        "last_error": clean_error,
         "repository": cfg.get("repository", ""),
         "sources": cfg.get("sources", []),
     }
@@ -436,11 +490,12 @@ def cmd_record_status(exit_code_str):
         except Exception:
             pass
     else:
+        alert_body = clean_error if clean_error else f"Backup failed (exit code {exit_code})! Check journal logs."
         subprocess.run(
             [
                 "notify-send",
                 "Restic Cloud Backup",
-                f"Backup failed (exit code {exit_code})! Check journal logs.",
+                alert_body,
                 "-u",
                 "critical",
                 "-a",
@@ -661,9 +716,12 @@ def main():
     subcmd = sys.argv[1]
     if subcmd == "install":
         cmd_install()
+    elif subcmd == "preflight":
+        cmd_preflight(plain="--plain" in sys.argv[2:])
     elif subcmd == "record-status":
         code = sys.argv[2] if len(sys.argv) > 2 else "0"
-        cmd_record_status(code)
+        err_msg = sys.argv[3] if len(sys.argv) > 3 else ""
+        cmd_record_status(code, err_msg)
     elif subcmd == "fetch-snapshots":
         cmd_fetch_snapshots()
     elif subcmd == "restore":

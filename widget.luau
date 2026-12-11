@@ -15,6 +15,7 @@ local lastBackupEpoch = 0
 local repoTarget = "Not configured"
 local isFailed = false
 local isWarning = false
+local lastError = ""
 
 local function shellQuote(s)
   return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
@@ -56,6 +57,7 @@ local function loadStatusJson()
   repoTarget = formatRepoTarget(noctalia.getConfig("repository"))
   isFailed = false
   isWarning = false
+  lastError = ""
 
   local path = noctalia.expandPath("~/.local/state/noctalia-restic/status.json")
   local raw = noctalia.readFile(path)
@@ -70,6 +72,9 @@ local function loadStatusJson()
       end
       if data.repository then
         repoTarget = formatRepoTarget(data.repository)
+      end
+      if type(data.last_error) == "string" and data.last_error ~= "" then
+        lastError = data.last_error
       end
       if data.status == "failed" then
         isFailed = true
@@ -104,12 +109,16 @@ local function updatePresentation()
     barWidget.setGlyph("alert-triangle")
     barWidget.setGlyphColor("error")
     barWidget.setText(showText and noctalia.tr("widget.text_failed") or "")
-    barWidget.setTooltip({
+    local failedTooltip = {
       { key = "Status", value = noctalia.tr("widget.status_failed") },
       { key = "Last Run", value = lastBackupHuman .. " (" .. relTime .. ")" },
       { key = "Target", value = repoTarget },
-      { key = "Left-click", value = "Inspect logs & unlock" },
-    })
+    }
+    if lastError ~= "" then
+      table.insert(failedTooltip, { key = "Reason", value = lastError })
+    end
+    table.insert(failedTooltip, { key = "Left-click", value = "Inspect logs & unlock" })
+    barWidget.setTooltip(failedTooltip)
   elseif stale then
     barWidget.setGlyph("alert-triangle")
     barWidget.setGlyphColor("error")
