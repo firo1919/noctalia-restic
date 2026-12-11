@@ -60,6 +60,7 @@
         "unlock_timeout": "Unlock command timed out.",
         "backup_started": "Backup started successfully.",
         "backup_start_failed": "Failed to start backup service",
+        "backup_active_guard": "A backup is currently running. Wait for it to finish first.",
         "prune_confirm_prompt": "Click Confirm to prune unneeded snapshots, or Cancel",
         "prune_started": "Pruning repository in background...",
         "prune_done": "Pruning finished successfully.",

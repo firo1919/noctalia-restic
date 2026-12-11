@@ -31,6 +31,7 @@ SNAPSHOTS_CACHE = os.path.join(CACHE_DIR, "snapshots.json")
 
 STATE_DIR = os.path.expanduser("~/.local/state/noctalia-restic")
 STATUS_FILE = os.path.join(STATE_DIR, "status.json")
+LOCK_FILE = os.path.join(STATE_DIR, "backup.lock")
 
 SYSTEMD_DIR = os.path.expanduser("~/.config/systemd/user")
 SERVICE_FILE = os.path.join(SYSTEMD_DIR, "noctalia-restic.service")
@@ -267,8 +268,18 @@ trap record_status EXIT
 
 echo "Starting Noctalia Restic Backup: $(date '+%Y-%m-%d %H:%M:%S')"
 
+LOCK_FILE={shlex.quote(LOCK_FILE)}
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "Another Noctalia Restic backup is already running." >&2
+    STATUS_RECORDED=1
+    exit 1
+  fi
+fi
+
 # Execute backup
-restic backup {excludes_args} {sources_str}
+restic backup --retry-lock 2m {excludes_args} {sources_str}
 backup_rc=$?
 if [ "$backup_rc" -ne 0 ]; then
   echo "Restic backup failed with exit code $backup_rc" >&2
@@ -277,6 +288,7 @@ fi
 
 # Apply retention policy
 restic forget \\
+  --retry-lock 2m \\
   --keep-daily {keep_daily} \\
   --keep-weekly {keep_weekly} \\
   --keep-monthly {keep_monthly} \\
@@ -553,6 +565,7 @@ def cmd_prune():
 
     cmd = [
         "restic", "forget",
+        "--retry-lock", "30s",
         "-r", repo,
         "--password-command", pwd_cmd,
         "--keep-daily", str(ret["keep_daily"]),

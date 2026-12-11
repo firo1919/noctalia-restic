@@ -430,8 +430,18 @@ local function triggerBackup()
   end, 5000)
 end
 
+local function isServiceActive()
+  return serviceState == "active" or serviceState == "activating"
+end
+
 local function unlockRepo()
   if isWorking then
+    return
+  end
+  if isServiceActive() then
+    statusMessage = tr("panel.backup_active_guard")
+    notify(tr("panel.title"), statusMessage, true)
+    render()
     return
   end
   isWorking = true
@@ -464,6 +474,12 @@ end
 
 local function pruneRepo()
   if isWorking then
+    return
+  end
+  if isServiceActive() then
+    statusMessage = tr("panel.backup_active_guard")
+    notify(tr("panel.title"), statusMessage, true)
+    render()
     return
   end
 
