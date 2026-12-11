@@ -19,20 +19,6 @@ description_key = "settings.service_name.description"
 default         = "noctalia-restic.service"
 
 [[setting]]
-key             = "repository"
-type            = "string"
-label_key       = "settings.repository.label"
-description_key = "settings.repository.description"
-default         = "rclone:EncryptedGoogleDrive:Backups"
-
-[[setting]]
-key             = "password_command"
-type            = "string"
-label_key       = "settings.password_command.label"
-description_key = "settings.password_command.description"
-default         = "rbw get restic-pass"
-
-[[setting]]
 key             = "enable_prune_action"
 type            = "bool"
 label_key       = "settings.enable_prune_action.label"

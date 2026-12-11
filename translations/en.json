@@ -4,17 +4,9 @@
             "description": "Show the Prune button in the panel (disabled by default for safety to prevent accidental snapshot removal)",
             "label": "Enable Prune Action"
         },
-        "password_command": {
-            "description": "Command used to retrieve the Restic repository encryption password (e.g. rbw get restic-pass)",
-            "label": "Password Command"
-        },
         "poll_interval_seconds": {
             "description": "How often to poll systemd for service status (in seconds)",
             "label": "Poll Interval (Seconds)"
-        },
-        "repository": {
-            "description": "Restic repository location (e.g. rclone:EncryptedGoogleDrive:Backups or /mnt/backup)",
-            "label": "Repository Location"
         },
         "service_name": {
             "description": "User systemd service running your backup script",
@@ -113,9 +105,6 @@
         "graph_title": "Backup Size Trend"
     },
     "widget": {
-        "idle_tooltip": "Restic: Healthy\nLeft-click: Dashboard\nRight-click: Run Backup",
-        "running_tooltip": "Restic: Backup currently in progress...",
-        "failed_tooltip": "Restic: Last backup failed! Click to inspect logs or unlock",
         "status_running": "Backup in progress...",
         "status_failed": "Backup FAILED",
         "status_warning": "Completed with warnings",

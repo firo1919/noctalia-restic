@@ -51,10 +51,22 @@ local function formatRepoTarget(repo)
   return repo:match("([^/:]+)$") or repo
 end
 
+local function loadRepoFromConfig()
+  local cfgPath = noctalia.expandPath("~/.config/noctalia-restic/config.json")
+  local raw = noctalia.readFile(cfgPath)
+  if raw and raw ~= "" then
+    local ok, data = pcall(noctalia.json.decode, raw)
+    if ok and type(data) == "table" and data.repository then
+      return data.repository
+    end
+  end
+  return nil
+end
+
 local function loadStatusJson()
   lastBackupHuman = "Never"
   lastBackupEpoch = 0
-  repoTarget = formatRepoTarget(noctalia.getConfig("repository"))
+  repoTarget = formatRepoTarget(loadRepoFromConfig())
   isFailed = false
   isWarning = false
   lastError = ""

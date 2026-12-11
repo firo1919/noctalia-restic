@@ -1335,8 +1335,6 @@ end
 
 function onOpen(_context)
   serviceName = noctalia.getConfig("service_name") or "noctalia-restic.service"
-  repository = noctalia.getConfig("repository") or "rclone:EncryptedGoogleDrive:Backups"
-  passwordCommand = noctalia.getConfig("password_command") or "rbw get restic-pass"
   enablePrune = noctalia.getConfig("enable_prune_action") == true
   staleHours = math.max(tonumber(noctalia.getConfig("stale_hours")) or 48, 1)
 
