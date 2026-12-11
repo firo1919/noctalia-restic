@@ -38,7 +38,12 @@ local isLocked = false
 local cfgRepo = ""
 local cfgPwdCmd = ""
 local cfgSources = ""
+local cfgExcludes = table.concat(DEFAULT_EXCLUDES, ", ")
 local cfgPreset = "daily_03"
+local cfgKeepDaily = "7"
+local cfgKeepWeekly = "4"
+local cfgKeepMonthly = "6"
+local cfgAutoPrune = false
 local restoreIncludePath = ""
 
 local isWorking = false
@@ -125,7 +130,12 @@ local function loadConfigFile()
   cfgRepo = repository
   cfgPwdCmd = passwordCommand
   cfgSources = "~/Personal"
+  cfgExcludes = table.concat(DEFAULT_EXCLUDES, ", ")
   cfgPreset = "daily_03"
+  cfgKeepDaily = "7"
+  cfgKeepWeekly = "4"
+  cfgKeepMonthly = "6"
+  cfgAutoPrune = false
 
   local path = noctalia.expandPath("~/.config/noctalia-restic/config.json")
   local raw = noctalia.readFile(path)
@@ -138,8 +148,17 @@ local function loadConfigFile()
       if data.sources and type(data.sources) == "table" and #data.sources > 0 then
         cfgSources = table.concat(data.sources, ", ")
       end
+      if data.excludes and type(data.excludes) == "table" then
+        cfgExcludes = table.concat(data.excludes, ", ")
+      end
       if data.schedule and type(data.schedule) == "table" then
         cfgPreset = data.schedule.preset or "daily_03"
+      end
+      if data.retention and type(data.retention) == "table" then
+        cfgKeepDaily = tostring(tonumber(data.retention.keep_daily) or 7)
+        cfgKeepWeekly = tostring(tonumber(data.retention.keep_weekly) or 4)
+        cfgKeepMonthly = tostring(tonumber(data.retention.keep_monthly) or 6)
+        cfgAutoPrune = data.retention.auto_prune == true
       end
     end
   end
@@ -392,6 +411,33 @@ local function saveAndApplySettings()
     sourcesList = { "~/Personal" }
   end
 
+  local excludesList = {}
+  for item in cfgExcludes:gmatch("[^,]+") do
+    local e = noctalia.string.trim(item)
+    if e ~= "" then
+      table.insert(excludesList, e)
+    end
+  end
+
+  local function parseNonNegInt(rawVal)
+    local trimmed = noctalia.string.trim(tostring(rawVal or ""))
+    if not trimmed:match("^%d+$") then
+      return nil
+    end
+    return tonumber(trimmed)
+  end
+
+  local keepDaily = parseNonNegInt(cfgKeepDaily)
+  local keepWeekly = parseNonNegInt(cfgKeepWeekly)
+  local keepMonthly = parseNonNegInt(cfgKeepMonthly)
+  if not keepDaily or not keepWeekly or not keepMonthly then
+    isWorking = false
+    statusMessage = tr("panel.retention_invalid")
+    notify("Restic Settings", statusMessage, true)
+    render()
+    return
+  end
+
   local onCal = (configData and configData.schedule and configData.schedule.on_calendar) or "*-*-* 03:00:00"
   if cfgPreset == "daily_03" then
     onCal = "*-*-* 03:00:00"
@@ -410,17 +456,17 @@ local function saveAndApplySettings()
     repository = cfgRepo ~= "" and cfgRepo or repository,
     password_command = cfgPwdCmd ~= "" and cfgPwdCmd or passwordCommand,
     sources = sourcesList,
-    excludes = (configData and configData.excludes) or DEFAULT_EXCLUDES,
+    excludes = excludesList,
     schedule = {
       preset = cfgPreset,
       on_calendar = onCal,
       persistent = true,
     },
-    retention = (configData and configData.retention) or {
-      keep_daily = 7,
-      keep_weekly = 4,
-      keep_monthly = 6,
-      auto_prune = false,
+    retention = {
+      keep_daily = keepDaily,
+      keep_weekly = keepWeekly,
+      keep_monthly = keepMonthly,
+      auto_prune = cfgAutoPrune,
     },
   }
 
@@ -1133,12 +1179,28 @@ function render()
       })
     )
 
+    -- Excludes input
+    table.insert(
+      settingsItems,
+      ui.label({ text = tr("panel.settings_excludes"), fontSize = 11, color = "on_surface_variant" })
+    )
+    table.insert(
+      settingsItems,
+      ui.input({
+        value = cfgExcludes,
+        placeholder = "e.g. **/.cache, **/node_modules",
+        onChange = function(val)
+          cfgExcludes = val
+        end,
+      })
+    )
+
     -- Schedule presets
     table.insert(
       settingsItems,
       ui.label({ text = tr("panel.settings_schedule"), fontSize = 11, color = "on_surface_variant" })
     )
-    local schedButtons = {
+    local schedRow1 = {
       ui.button({
         text = tr("panel.schedule_daily_03"),
         variant = (cfgPreset == "daily_03") and "primary" or "ghost",
@@ -1147,6 +1209,7 @@ function render()
           cfgPreset = "daily_03"
           render()
         end,
+        flexGrow = 1,
       }),
       ui.button({
         text = tr("panel.schedule_daily_22"),
@@ -1156,7 +1219,20 @@ function render()
           cfgPreset = "daily_22"
           render()
         end,
+        flexGrow = 1,
       }),
+      ui.button({
+        text = tr("panel.schedule_twice_daily"),
+        variant = (cfgPreset == "twice_daily") and "primary" or "ghost",
+        fontSize = 10,
+        onClick = function()
+          cfgPreset = "twice_daily"
+          render()
+        end,
+        flexGrow = 1,
+      }),
+    }
+    local schedRow2 = {
       ui.button({
         text = tr("panel.schedule_every_6h"),
         variant = (cfgPreset == "every_6h") and "primary" or "ghost",
@@ -1165,6 +1241,7 @@ function render()
           cfgPreset = "every_6h"
           render()
         end,
+        flexGrow = 1,
       }),
       ui.button({
         text = tr("panel.schedule_manual"),
@@ -1174,9 +1251,65 @@ function render()
           cfgPreset = "manual"
           render()
         end,
+        flexGrow = 1,
       }),
     }
-    table.insert(settingsItems, ui.row({ gap = 4, align = "center" }, schedButtons))
+    table.insert(settingsItems, ui.row({ gap = 4, align = "center" }, schedRow1))
+    table.insert(settingsItems, ui.row({ gap = 4, align = "center" }, schedRow2))
+
+    -- Retention & auto-prune
+    table.insert(
+      settingsItems,
+      ui.label({ text = tr("panel.settings_retention"), fontSize = 11, color = "on_surface_variant" })
+    )
+    table.insert(
+      settingsItems,
+      ui.row({ gap = 6, align = "center" }, {
+        ui.column({ gap = 2, flexGrow = 1 }, {
+          ui.label({ text = tr("panel.retention_daily"), fontSize = 9, color = "on_surface_variant" }),
+          ui.input({
+            value = cfgKeepDaily,
+            placeholder = "7",
+            onChange = function(val)
+              cfgKeepDaily = val
+            end,
+          }),
+        }),
+        ui.column({ gap = 2, flexGrow = 1 }, {
+          ui.label({ text = tr("panel.retention_weekly"), fontSize = 9, color = "on_surface_variant" }),
+          ui.input({
+            value = cfgKeepWeekly,
+            placeholder = "4",
+            onChange = function(val)
+              cfgKeepWeekly = val
+            end,
+          }),
+        }),
+        ui.column({ gap = 2, flexGrow = 1 }, {
+          ui.label({ text = tr("panel.retention_monthly"), fontSize = 9, color = "on_surface_variant" }),
+          ui.input({
+            value = cfgKeepMonthly,
+            placeholder = "6",
+            onChange = function(val)
+              cfgKeepMonthly = val
+            end,
+          }),
+        }),
+      })
+    )
+    table.insert(
+      settingsItems,
+      ui.button({
+        text = tr("panel.retention_auto_prune") .. (cfgAutoPrune and ": ON" or ": OFF"),
+        glyph = cfgAutoPrune and "check" or "x",
+        variant = cfgAutoPrune and "primary" or "ghost",
+        fontSize = 10,
+        onClick = function()
+          cfgAutoPrune = not cfgAutoPrune
+          render()
+        end,
+      })
+    )
 
     table.insert(settingsItems, ui.separator())
 
