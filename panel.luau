@@ -230,10 +230,30 @@ local function checkLockStatus()
   end, 25000)
 end
 
+local function refreshLogs(forceRender)
+  noctalia.runAsync("journalctl --user -u " .. shellQuote(serviceName) .. " -n 30 --no-pager", function(res)
+    local nextLines = {}
+    local out = (res and res.stdout) or ""
+    if out ~= "" then
+      for line in out:gmatch("[^\r\n]+") do
+        if not line:match("^%-%-%s+Boot") and not line:match("^%s*$") then
+          table.insert(nextLines, cleanLogLine(line))
+        end
+      end
+    end
+    local changed = table.concat(logLines, "\n") ~= table.concat(nextLines, "\n")
+    logLines = nextLines
+    if forceRender or changed then
+      render()
+    end
+  end, 15000)
+end
+
 local function refreshStatus(forceRender)
   local prevEpoch = statusData and statusData.last_backup_epoch or nil
   local prevStatus = statusData and statusData.status or nil
   local prevState = serviceState
+  local wasActive = (prevState == "active" or prevState == "activating")
 
   loadStatusFile()
 
@@ -248,32 +268,23 @@ local function refreshStatus(forceRender)
       nextState = "unknown"
     end
     serviceState = nextState
+    local nowActive = (serviceState == "active" or serviceState == "activating")
+    if wasActive and not nowActive then
+      loadCachedSnapshots()
+      refreshLogs(false)
+      checkLockStatus()
+    end
     if forceRender or statusChanged or (prevState ~= serviceState) then
       render()
     end
   end, 10000)
 end
 
-local function refreshLogs()
-  noctalia.runAsync("journalctl --user -u " .. shellQuote(serviceName) .. " -n 14 --no-pager", function(res)
-    logLines = {}
-    local out = (res and res.stdout) or ""
-    if out ~= "" then
-      for line in out:gmatch("[^\r\n]+") do
-        if not line:match("^%-%-%s+Boot") and not line:match("^%s*$") then
-          table.insert(logLines, cleanLogLine(line))
-        end
-      end
-    end
-    render()
-  end, 15000)
-end
-
 local function refreshAll()
   loadConfigFile()
   loadCachedSnapshots()
   refreshStatus(true)
-  refreshLogs()
+  refreshLogs(true)
   checkLockStatus()
 end
 
@@ -607,7 +618,7 @@ function render()
       fontSize = 11,
       onClick = function()
         activeTab = "logs"
-        render()
+        refreshLogs(true)
       end,
       flexGrow = 1,
     }),
@@ -938,6 +949,27 @@ function render()
 
   elseif activeTab == "logs" then
     local logItems = {}
+    table.insert(
+      logItems,
+      ui.row({ align = "center", justify = "between" }, {
+        ui.label({
+          text = tr("panel.logs_title"),
+          fontSize = 12,
+          fontWeight = "bold",
+          color = "on_surface",
+          flexGrow = 1,
+        }),
+        ui.button({
+          text = tr("panel.btn_refresh"),
+          glyph = "refresh",
+          variant = "ghost",
+          fontSize = 11,
+          onClick = function()
+            refreshLogs(true)
+          end,
+        }),
+      })
+    )
     if #logLines == 0 then
       table.insert(
         logItems,
@@ -1119,4 +1151,7 @@ function update()
     end
   end
   refreshStatus(disarmed)
+  if activeTab == "logs" or isServiceActive() then
+    refreshLogs(false)
+  end
 end
